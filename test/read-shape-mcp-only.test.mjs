@@ -80,10 +80,21 @@ function differingPaths(left, right, limit = DIFF_PATHS_MAX) {
 }
 /** What differs between two serialized responses, as a message block. Called only when they are not equal. */
 function explainDifference(left, right) {
-  const at = [...left].findIndex((c, i) => c !== right[i]);
-  const first = at === -1 ? Math.min(left.length, right.length) : at;
-  const window = (s) => `«${s.slice(Math.max(0, first - DIFF_WINDOW / 4), first + DIFF_WINDOW * 0.75).replace(/\n/g, "\\n")}»`;
-  const where = `first differing character at index ${first} (lengths ${left.length} and ${right.length}): left …${window(left)}…, right …${window(right)}…`;
+  // ONE UNIT THROUGHOUT: UTF-16 code units, which is what `.length`, `[i]` and `.slice` all count. (Spreading the string would count code points, and an unchanged
+  // supplementary character such as an emoji before the real difference would then put the reported index off by one for each.) A difference inside a
+  // surrogate pair is reported at the pair's start, and the window never cuts a pair in half.
+  const units = Math.min(left.length, right.length);
+  let first = 0;
+  while (first < units && left.charCodeAt(first) === right.charCodeAt(first)) first += 1;
+  const isLow = (s, i) => { const c = s.charCodeAt(i); return c >= 0xdc00 && c <= 0xdfff; };
+  if (first > 0 && (isLow(left, first) || isLow(right, first))) first -= 1;
+  const window = (s) => {
+    let from = Math.max(0, first - DIFF_WINDOW / 4), to = Math.min(s.length, first + DIFF_WINDOW * 0.75);
+    if (from > 0 && isLow(s, from)) from -= 1;
+    if (to < s.length && isLow(s, to)) to += 1;
+    return `«${s.slice(from, to).replace(/\n/g, "\\n")}»`;
+  };
+  const where = `first difference at UTF-16 index ${first} (lengths ${left.length} and ${right.length}, in UTF-16 units): left …${window(left)}…, right …${window(right)}…`;
   let l, r;
   try { l = JSON.parse(left); r = JSON.parse(right); } catch { return `the two responses are not both JSON; ${where}`; }
   const { paths, total } = differingPaths(l, r);
@@ -261,13 +272,43 @@ test("POS-1271 diagnostics: a difference that is not in any field is reported as
   const e = failure(left, right);
   assert.ok(e);
   assert.match(e.message, /no field differs: the parsed values are equal, so the strings differ only in serialization \(key order or spacing\)/);
-  assert.match(e.message, /first differing character at index 2 \(lengths 13 and 13\)/);
+  assert.match(e.message, /first difference at UTF-16 index 2 \(lengths 13 and 13, in UTF-16 units\)/);
   assert.doesNotMatch(e.message, /0 differing path/);
   assert.equal(e.actual, left);
   // and a truncated response (a prefix) is a difference at its end, with both lengths
   const cut = failure(JSON.stringify({ a: [1, 2, 3] }), JSON.stringify({ a: [1, 2, 3] }).slice(0, -3));
-  assert.match(cut.message, /not both JSON; first differing character at index 10/, "where the shorter response ends");
+  assert.match(cut.message, /not both JSON; first difference at UTF-16 index 10/, "where the shorter response ends");
   assert.match(cut.message, /lengths 13 and 10/);
+});
+
+test("POS-1271 diagnostics: an unchanged supplementary character (an emoji) before the real difference does not shift the reported location", () => {
+  // one index unit throughout: the message's index, both lengths and both windows are UTF-16 units, the units `.length`, `[i]` and `.slice` count
+  const left = JSON.stringify({ a: "😀😀 and 🌊", note: "x", tail: "same" }), right = JSON.stringify({ a: "😀😀 and 🌊", note: "y", tail: "same" });
+  const at = left.indexOf(`"x"`) + 1;                                  // the real difference, in UTF-16 units
+  assert.notEqual(at, [...left.slice(0, at)].length, "the setup: counting code points would put it somewhere else");
+  const e = failure(left, right);
+  assert.match(e.message, new RegExp(`first difference at UTF-16 index ${at} \\(lengths ${left.length} and ${right.length}, in UTF-16 units\\)`));
+  const mine = e.message.split("\n+ actual")[0];
+  const [, leftWindow, rightWindow] = /left …«([^»]*)»…, right …«([^»]*)»…/.exec(mine);
+  assert.ok(leftWindow.includes(`"x"`) && !leftWindow.includes(`"y"`), `the left window is around the difference: ${leftWindow}`);
+  assert.ok(rightWindow.includes(`"y"`) && !rightWindow.includes(`"x"`), `the right window is around the difference: ${rightWindow}`);
+  assert.match(mine, /\$\.note: left "x" \| right "y"/, "the path report is the same one");
+  // the same difference with the emoji removed reports the earlier index: the shift is exactly the units the emoji take
+  const plain = failure(JSON.stringify({ a: "ab and c", note: "x", tail: "same" }), JSON.stringify({ a: "ab and c", note: "y", tail: "same" }));
+  assert.match(plain.message, /first difference at UTF-16 index 24 /);
+  assert.equal(at, 24 + ("😀😀 and 🌊".length - "ab and c".length), "an emoji is two units, and the report counts them as two");
+});
+
+test("POS-1271 diagnostics: a difference inside a surrogate pair is reported at the pair's start, and no window cuts a pair in half", () => {
+  const lone = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+  const left = JSON.stringify({ s: "😀" }), right = JSON.stringify({ s: "😁" });   // the same high surrogate, a different low one
+  const e = failure(left, right);
+  const mine = e.message.split("\n+ actual")[0];
+  assert.match(mine, /first difference at UTF-16 index 6 /, "the start of the differing character, not its second half");
+  assert.doesNotMatch(mine, lone, "the explanation holds no lone surrogate");
+  // a window that would end between the two halves of an emoji is moved to take both
+  const long = (c) => JSON.stringify({ pad: "p".repeat(26), s: c, tail: "z".repeat(40) });
+  for (const [a, b] of [["😀", "😁"], ["x", "😀"], ["😀", "y"]]) assert.doesNotMatch(failure(long(a), long(b)).message.split("\n+ actual")[0], lone, `${a} vs ${b}`);
 });
 
 test("POS-1271 diagnostics: a differing array length and a differing type are paths too", () => {

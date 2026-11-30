@@ -757,8 +757,9 @@ export async function publishedMarkFrom(client) {
  *   settled — the `marks` row's own columns and its `data` residue ("the record's own residue",
  *             004_marks_data.sql): kind, owner (the author), body, geometry's at/extent/points, then every
  *             authored key `data` carries. Null when no standing row has the id.
- *   live    — this household's own `claims` row for the id, the same way (`body`, `geometry`, `class`, and
- *             `data` minus the docket pen's plumbing). Null when the household has no live claim for it.
+ *   live    — EVERY one of this household's own `claims` rows for the id (a pending claim and a private draft can
+ *             coexist), each the same way (`body`, `geometry`, `class`, and `data` minus the docket pen's
+ *             plumbing). An empty list when the household has no live claim for it.
  *
  * Which keys of these records are "authored" is `mark-record.mjs § authoredFields`'s to say, not this read's.
  * `keys` is the household's declared spelling set (`scoped`'s third argument), the same one `pgLiveMarks` reads by.
@@ -779,10 +780,12 @@ export async function pgAmendmentBefore(client, id, { keys = [], statuses = LIVE
     `SELECT slug, class, body, geometry, data FROM claims WHERE status = ANY($1) AND household = ANY($2) AND slug = $3`,
     [statuses, keys, id])).rows.filter((r) => r.slug === id);
   const s = settledRows[0] ?? null;
-  const l = liveRows[0] ?? null;
+  // EVERY live row of the id, not the first: a pending claim and a private draft of one slug can coexist (an
+  // unstaked amendment stays private while an earlier pending claim stands, world2-claims § the supersession), and
+  // the next amendment replaces both — so a field only the other row carries would be hidden by taking one.
   return {
     settled: s ? { ...dataOf(s.data), kind: s.kind, by: s.owner, ...(s.body == null ? {} : { body: s.body }), ...geomOf(s.geometry) } : null,
-    live: l ? { ...dataOf(l.data), kind: dataOf(l.data).kind ?? l.class, ...(l.body == null ? {} : { body: l.body }), ...geomOf(l.geometry) } : null,
+    live: liveRows.map((l) => ({ ...dataOf(l.data), kind: dataOf(l.data).kind ?? l.class, ...(l.body == null ? {} : { body: l.body }), ...geomOf(l.geometry) })),
   };
 }
 

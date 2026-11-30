@@ -71,10 +71,11 @@ export function amendmentLossAnswer(lost) {
  */
 export function journalLoss({ read, hadSettled, hadLive }, after) {
   if (!read) return null;
+  const live = Array.isArray(read.live) ? read.live : (read.live ? [read.live] : []);
   if (hadSettled && !read.settled) return null;
-  if (hadLive && !read.live) return null;
-  if (!read.settled && !read.live) return null;
-  return lossOf([read.settled, read.live], after);
+  if (hadLive && live.length === 0) return null;
+  if (!read.settled && live.length === 0) return null;
+  return lossOf([read.settled, ...live], after);
 }
 
 /**

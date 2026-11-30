@@ -448,6 +448,24 @@ test("a mark that exists only as the author's live draft: its authored fields an
   assert.deepEqual(out.fields_dropped, ["image"]);
 });
 
+test("a pending claim AND a private draft of one slug, a distinct authored field on each: both are named, in either row order, on preview and written answers", { skip }, async () => {
+  const claimRow = (n, status, data) => ({ id: `00000000-0000-0000-0000-00000000001${n}`, slug: "alpha/the-sketch", class: "sited", claimant: "alpha", household: "hh:alpha-house",
+    status, body: `the ${status} sketch`, geometry: { slug: "alpha/the-sketch", at: { x: 110, y: 105 }, extent: { w: 2, h: 2 } }, stake: status === "pending" ? 1 : 0,
+    data: { by: "alpha", kind: "sited", date: "2026-11-01", _journal_seq: n, ...data }, submitted_at: new Date(`2026-11-0${n}T00:00:00Z`) });
+  const pending = claimRow(1, "pending", { only_on_pending: "a" });
+  const draft = claimRow(2, "draft", { only_on_draft: "b" });
+  const send = { slug: "the-sketch", amend: true, kind: "sited", at: { x: 110, y: 105 }, extent: { w: 2, h: 2 }, body: "a better sketch" };
+  for (const claims of [[pending, draft], [draft, pending]]) {
+    const seen = await amend({ ...send, preview: true }, [], { claims });
+    assert.deepEqual(seen.out.fields_dropped, ["only_on_draft", "only_on_pending"], "preview: a field only the other row carries is not hidden");
+    const written = await amend({ ...send }, [], { claims });
+    assert.equal(written.out.amended, true, "still accepted");
+    assert.deepEqual(written.out.fields_dropped, seen.out.fields_dropped, "written: the same list");
+    assert.equal(written.out.fields_dropped_note, seen.out.fields_dropped_note);
+    assert.equal(written.store.acts.length, 1);
+  }
+});
+
 test("UNREAD is never an empty list and never a refusal: the answer says it could not read, and the change is accepted", { skip }, async () => {
   for (const [label, rows, opts] of [["the standing row is absent", [], {}], ["the read throws", [LANTERN_ROW], { unreadable: true }]]) {
     const { out } = await amend({ ...LANTERN, preview: true }, rows, opts);

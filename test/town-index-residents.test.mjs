@@ -50,7 +50,7 @@ const TWINS = twinGolden("town-index-residents");
 const tmp = mkdtempSync(join(tmpdir(), "town-index-residents-"));
 const NOW = Date.parse("2026-07-14T12:00:00Z");
 const AS_OF = "fixturesha000000000000000000000000000000";
-let s = null, skip = false, api, db;
+let s = null, emptyIndex = null, skip = false, api, db;
 const offices = {};
 
 before(async () => {
@@ -68,8 +68,10 @@ before(async () => {
   await seedTownIndex(w, db);
   await w.end();
   api = await s.connect("office_api");
+  emptyIndex = await startStore({ db: "empty_town_index" });
 
   for (const [name, env] of [["switched", { WORLD2_PG: "1", WORLD2_PG_URL: s.url("office_api") }],
+    ["uninitialized", { WORLD2_PG: "1", WORLD2_PG_URL: emptyIndex.url("office_api") }],
     ["cut-off", { WORLD2_PG: "1", WORLD2_PG_URL: "postgres://office_api:x@127.0.0.1:9/none" }]]) {
     const child = spawn(process.execPath, [join(ROOT, "src", "server.mjs"), "--port", "0",
       "--oauth-db", existingOauthDb(join(tmp, `${name}-oauth.db`)), "--roles-db", join(tmp, `${name}-roles.db`)], {
@@ -89,6 +91,7 @@ before(async () => {
 after(async () => {
   for (const { child } of Object.values(offices)) if (child.exitCode === null) { const gone = new Promise((ok) => child.on("exit", ok)); child.kill(); await gone; }
   if (api) await api.end().catch(() => {});
+  if (emptyIndex) await emptyIndex.stop();
   if (s?.stop) await s.stop();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
@@ -403,6 +406,9 @@ test("#4536: the focused sheet distinguishes absence, a store outage, and likene
   const unavailable = await read("/residents/wright", "cut-off");
   assert.equal(unavailable.status, 503);
   assert.deepEqual(await read("/residents/wright/sheet", "cut-off"), unavailable);
+  const uninitialized = await read("/residents/wright/sheet", "uninitialized");
+  assert.equal(uninitialized.status, 503);
+  assert.equal(uninitialized.body.defect, "the town index has not been ingested yet");
 
   await seedRegistry(s, { schema_version: 1, households: {
     "no-house": { since: "2026-07-01", declared_by: "fixture", residents: ["wright"], likeness: { answer: "no" } },

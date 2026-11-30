@@ -2045,6 +2045,7 @@ const route = async (req, res, resolvedKey = null, t0 = Date.now()) => {
           if (sheetFor) {
             const got = await townIndexStore.storeAnswer((c) => townIndexStore.residentExists(c, sheetFor));
             if (got.refused) return bounce(res, 503, got.refused.defect, got.refused.hint);
+            if (got.asOf == null) return bounce(res, 503, "the town index has not been ingested yet", "try again after the town index has caught up");
             if (!got.out) return missingResident(res, sheetFor);
           }
           const d = await import("./depictions.mjs");

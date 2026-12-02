@@ -858,6 +858,44 @@ test("completion never signs onto a RED ledger: the mint's own arrival predicate
   assert.equal(S.ledgerArrivalRed(townInABottle()), false, "a green ledger passes the same predicate");
 });
 
+// POS-1166: the keep tick verifies its arrival commit OFF the town lock and hands the verdict in; under the lock a completion
+// asks only whether the clone IS that clean commit, and never runs the whole-ledger verify there.
+test("POS-1166 · the keep tick's verdict: verified only on the very commit it read, clean; red as handed; anything else unverified", async () => {
+  const { arrivalOf } = await import("../deploy/event-sparks-pass.mjs");
+  const dir = townInABottle();
+  const head = git(dir, "rev-parse", "HEAD").trim();
+  assert.equal(arrivalOf(head)(dir), "verified");
+  assert.equal(arrivalOf("red")(dir), "red");
+  for (const v of ["unverified", "", "HEAD", head.slice(0, 12), undefined]) assert.equal(arrivalOf(v)(dir), "unverified", String(v));
+  writeFileSync(join(dir, "a-resident-draft.md"), "untracked: in no commit, never landed\n");
+  assert.equal(arrivalOf(head)(dir), "verified", "an untracked file is not the commit's view");
+  appendFileSync(join(dir, "WHITE_PAGES", "stamp-ledger.md"), "- uncommitted\n");
+  assert.equal(arrivalOf(head)(dir), "unverified", "a tracked change nobody committed is not the view that was verified");
+  git(dir, "-c", "user.name=fixture", "-c", "user.email=fixture@test.invalid", "commit", "-qam", "another writer's commit");
+  assert.equal(arrivalOf(head)(dir), "unverified", "a moved head is not the verified commit");
+  assert.equal(arrivalOf(head)(join(dir, "no-such-clone")), "unverified", "a clone that cannot be read is never verified");
+});
+
+test("POS-1166 · a completion told `unverified` waits (unverified-head) and one told `red` refuses (ledger-red): nothing planned, signed, committed or claimed", async () => {
+  const dir = townInABottle();
+  const { row, after: now } = await endedEvent(dir, "Sorbet on a moved head");
+  const lines = ledgerText(dir), head = git(dir, "rev-parse", "HEAD").trim();
+  const calls = plannerCalls.length;
+  const waited = await complete(dir, row, now, { arrival: () => "unverified" });
+  assert.equal(waited.error?.reason, "unverified-head", JSON.stringify(waited));
+  const refused = await complete(dir, row, now, { arrival: () => "red" });
+  assert.equal(refused.error?.reason, "ledger-red", JSON.stringify(refused));
+  assert.equal(ledgerText(dir), lines, "no line signed");
+  assert.equal(git(dir, "rev-parse", "HEAD").trim(), head, "nothing committed");
+  assert.equal(plannerCalls.length, calls, "not even planned");
+  assert.equal((await claimOf(`wright/${row.id.split("/").slice(1).join("/")}`)).length, 0, "no spark claim");
+  assert.equal((await postRow(row.id)).fields.completed, undefined, "no receipt: the event is still due");
+  // the same event, told the verdict of the commit the clone IS: it completes, the town's own verifier green after it
+  const done = await complete(dir, row, now, { arrival: (await import("../deploy/event-sparks-pass.mjs")).arrivalOf(head) });
+  assert.equal(done.completed, true, JSON.stringify(done));
+  assert.equal(verifies(dir).status, 0);
+});
+
 test("completion never adopts or guesses: a return that is not its batch is refused, a ledger's spark id already held is refused, and a fresh id taken is suffixed", async () => {
   // a foreign return: the stake came home without its backing — not this completion's batch
   const dir = townInABottle();
@@ -949,4 +987,22 @@ test("the pass never signs onto a RED ledger: an event due meets its completion'
   assert.equal(ledgerText(dir), lines, "nothing signed");
   assert.equal(git(dir, "rev-parse", "HEAD").trim(), head, "nothing committed");
   assert.equal((await postRow("wright/red-ledger-night")).fields.completed, undefined, "the event waits for a green ledger");
+});
+
+test("POS-1166 · the pass, handed the keep tick's verdict: a clone that is not the verified commit waits (exit 5), a red verdict refuses (exit 4); nothing signed", async () => {
+  const { main } = await import("../deploy/event-sparks-pass.mjs");
+  const dir = townInABottle();
+  const head = git(dir, "rev-parse", "HEAD").trim();
+  const lines = ledgerText(dir);
+  // the earlier test's event is still due (it waits for a green ledger); this town is green
+  assert.equal((await postRow("wright/red-ledger-night")).fields.completed, undefined);
+  const quiet = [console.error, console.log]; console.error = () => {}; console.log = () => {};
+  try {
+    assert.equal(await main(["--town", dir, "--key", KEY_FILE, "--verified-head", "f".repeat(40)], ENV), 5, "another commit's verdict: wait a tick");
+    assert.equal(await main(["--town", dir, "--key", KEY_FILE, "--verified-head", "unverified"], ENV), 5, "no verdict: wait a tick");
+    assert.equal(await main(["--town", dir, "--key", KEY_FILE, "--verified-head", "red"], ENV), 4);
+  } finally { [console.error, console.log] = quiet; }
+  assert.equal(ledgerText(dir), lines, "nothing signed");
+  assert.equal(git(dir, "rev-parse", "HEAD").trim(), head, "nothing committed");
+  assert.equal((await postRow("wright/red-ledger-night")).fields.completed, undefined, "still due");
 });

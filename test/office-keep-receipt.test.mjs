@@ -86,6 +86,8 @@ const TOWN_TOOLS = {
 import { readFileSync } from "node:fs";
 import "./registry-source.mjs";
 trail("verify");
+// POS-1166: the deliberately slow full verifier (STUB_VERIFY_MS); STUB_VERIFY_MARK says it has begun
+if (process.env.STUB_VERIFY_MS) { appendFileSync(process.env.STUB_VERIFY_MARK, "x"); await new Promise((r) => setTimeout(r, Number(process.env.STUB_VERIFY_MS))); }
 const lines = readFileSync(${JSON.stringify(LEDGER)}, "utf8").split("\\n");
 const bad = lines.findIndex((l) => l.includes("RED"));
 if (bad !== -1) { console.log("stamp-ledger verification FAILED: line " + (bad + 1)); process.exit(1); }
@@ -149,9 +151,11 @@ if (process.env.STUB_OTHER_WRITER) {
   "tools/ballots-backfill.mjs": plain("ballots"),
   // The event-sparks pass (POS-1035), after the mint's commit and before the snapshot. Its one guard is the real pass's: a stamp
   // ledger holding lines nobody committed is not touched (exit 3, the next tick asks again). Otherwise nothing is due here.
+  // POS-1166: it records the verdict it was handed (--verified-head) beside the trail, one line per call.
   "deploy/event-sparks-pass.mjs": plain("sparks", `
 import { execFileSync } from "node:child_process";
 const town = process.argv[process.argv.indexOf("--town") + 1];
+appendFileSync(process.env.STUB_CALLS + ".verdict", process.argv[process.argv.indexOf("--verified-head") + 1] + "\\n");
 const dirty = execFileSync(${JSON.stringify(which("git") ?? "git")}, ["-C", town, "status", "--porcelain", "--", ${JSON.stringify(LEDGER)}], { encoding: "utf8" }).trim();
 if (dirty) { console.error("[event-sparks] the stamp ledger holds lines nobody committed — stub"); process.exit(3); }
 if (process.env.STUB_SPARKS_RC) process.exit(Number(process.env.STUB_SPARKS_RC)); // the pass's own exit, as the shell maps it`),
@@ -322,7 +326,7 @@ function envFor(fx, extra = {}) {
     TOWN_CLONE: fx.town, WORLD_CLONE: fx.town, TOWN_LOCK: join(fx.root, "town.lock"),
     OFFICE_KEEP_LOG: join(fx.harbor, "office-keep.jsonl"),
     HOUSEHOLD_KEYS_LOG: join(fx.harbor, "household-keys.jsonl"),
-    STUB_CALLS: join(fx.root, "calls.txt"), STUB_HANG_MARK: join(fx.root, "hanging"),
+    STUB_CALLS: join(fx.root, "calls.txt"), STUB_HANG_MARK: join(fx.root, "hanging"), STUB_VERIFY_MARK: join(fx.root, "verifying"),
     STUB_ORIGIN: fx.origin, STUB_PUSHED_MARK: join(fx.root, "pushed"),
     ...extra,
   };
@@ -356,6 +360,8 @@ function receipt(fx) {
   return r;
 }
 const calls = (fx) => (existsSync(join(fx.root, "calls.txt")) ? readFileSync(join(fx.root, "calls.txt"), "utf8").trim().split("\n") : []);
+/** What each sparks call was told of the tick's verdict (POS-1166: --verified-head). */
+const verdicts = (fx) => (existsSync(join(fx.root, "calls.txt.verdict")) ? readFileSync(join(fx.root, "calls.txt.verdict"), "utf8").trim().split("\n") : []);
 const status = (fx) => fx.g("-C", fx.town, "status", "--porcelain", "--untracked-files=all").trim();
 const published = (fx) => existsSync(join(fx.panes, "live", "published"));
 /** No SNAP and no HOLD directory left behind: the cleanup ran after the receipt. */
@@ -473,6 +479,7 @@ test("mint · a ledger that arrives red: mint refused ledger-red (exit 0 is not 
   });
   // POS-1035: the sparks pass runs (nothing is due here, so it judges no ledger; with an event due it refuses a red one, exit 4)
   assert.deepEqual(calls(fx).slice(0, 8), ["registry", "settle", "standing", "gangway", "verify", "sparks", "hearth_joins", "settlements"]);
+  assert.deepEqual(verdicts(fx), ["red"], "the sparks hear the plan's red verdict, and verify nothing again under the lock");
   assert.ok(published(fx));
 });
 
@@ -929,6 +936,118 @@ test("overlapping finishers (the real flock): six ticks finishing at once into o
   assert.deepEqual(results, [0, 0, 0, 0, 0, 0]);
   const lines = readFileSync(shared, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.deepEqual(lines.map((l) => l.run).sort(), [...ids].sort(), "every run's receipt, once");
+});
+
+// ── POS-1166: A RESIDENT'S WRITE NEVER WAITS ON A WHOLE-LEDGER VERIFY ────────
+//
+// Rei's supper-walk request timed out behind the keep tick, which held town.lock through two full verifies (57–70 s on the
+// box). The tick now verifies its own snapshot of the arrival commit off the lock and retakes the lock only to land that exact
+// candidate on an unchanged view. Each test below runs the REAL flock with a deliberately slow verifier (STUB_VERIFY_MS) and a
+// competitor taking the town lock the way a resident's write does, `flock -w 1`, while the verifier runs.
+// KEEP_BASELINE_REF=a802d6a6 (main before this change) is the control: the old script verifies inside the lock, and the
+// competitor's flock refuses (the first assertion each test makes).
+const SLOW_MS = 3000;
+const flockSkip = skip || (!which("flock") && "no flock here");
+/** The tick's two hold lines, in ms: { arrival, landing }. */
+function holds(stderr) {
+  const at = (n) => Number(stderr.match(new RegExp(`town lock held (\\d+) ms \\(${n}\\)`))?.[1] ?? NaN);
+  return { arrival: at("arrival"), landing: at("landing") };
+}
+/** Start the tick with the slow verifier, wait for the verifier to begin, then run `script` under `flock -w 1` on the town lock. */
+async function whileVerifying(fx, extra, script) {
+  const child = spawn(SH, [projected(fx)], { cwd: fx.office, env: envFor(fx, { STUB_VERIFY_MS: String(SLOW_MS), ...extra }), stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  let finished = false;
+  child.stderr.on("data", (d) => { stderr += d; });
+  const done = new Promise((ok) => child.on("exit", (code) => { finished = true; ok(code); }));
+  for (let i = 0; i < 1500 && !existsSync(join(fx.root, "verifying")); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(join(fx.root, "verifying")), "the tick's verifier never began");
+  const began = Date.now();
+  const c = spawnSync(which("flock"), ["-w", "1", join(fx.root, "town.lock"), SH, "-c", script], {
+    env: { ...process.env, ...GIT_ENV, TOWN: fx.town }, encoding: "utf8",
+  });
+  const competitor = { status: c.status, stderr: c.stderr, waited: Date.now() - began, duringVerify: !finished && Date.now() - began < SLOW_MS };
+  return { code: await done, stderr, competitor };
+}
+// A resident-style write: a letter committed to the shared clone and pushed, under the town lock.
+const RESIDENT_WRITE = `cd "$TOWN" && mkdir -p WHITE_PAGES/a-room && echo "a supper-walk letter" > WHITE_PAGES/a-room/letter.md && git add -A && git commit -qm "a resident's letter" && git push -q`;
+
+test("POS-1166 · a slow full verifier runs while a resident's lock user proceeds; both holds stay under the verify time, and the verified head is the sparks'", { skip: flockSkip }, async (t) => {
+  const fx = fixture(["row 1", "row 2"], { realFlock: true });
+  const r = await whileVerifying(fx, { ...OWED, STUB_WELCOME: "welcome row 4" }, "true");
+  assert.equal(r.competitor.status, 0, `the competitor's flock -w 1 was refused while the tick verified: ${r.competitor.stderr}`);
+  assert.ok(r.competitor.duringVerify, `the competitor had the lock within ${r.competitor.waited} ms, while the verifier ran`);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(steps(receipt(fx)), GREEN, "both verifies ran in full, and the tick landed as any green tick");
+  assert.equal(calls(fx).filter((c) => c === "verify").length, 2, "the arrival verify and the strict verify after the write, both off the lock");
+  const h = holds(r.stderr);
+  t.diagnostic(`competitor waited ${r.competitor.waited} ms; town lock held ${h.arrival} ms (arrival), ${h.landing} ms (landing); each verify ${SLOW_MS} ms`);
+  assert.ok(h.arrival < SLOW_MS && h.landing < SLOW_MS, `no hold spans a verify: ${JSON.stringify(h)}`);
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "mint row 3", "welcome row 4"]);
+  assert.deepEqual(verdicts(fx), [fx.g("-C", fx.town, "rev-parse", "HEAD").trim()], "the sparks are told the landed head, which the plan verified whole");
+  assert.equal(status(fx), "");
+});
+
+test("POS-1166 · another writer lands during the plan: commit refused moved, its commit kept, nothing restored over it, and the next tick mints each payment once", { skip: flockSkip }, async () => {
+  const fx = fixture(["row 1", "row 2"], { realFlock: true });
+  const arrived = fx.g("-C", fx.town, "rev-parse", "HEAD").trim();
+  const r = await whileVerifying(fx, PAYMENTS, RESIDENT_WRITE);
+  assert.equal(r.competitor.status, 0, `the resident's write was refused while the tick verified: ${r.competitor.stderr}`);
+  assert.ok(r.competitor.duringVerify);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(steps(receipts(fx)[0]), { ...GREEN, commit: "refused:moved", push: "notrun", sync: "notrun" });
+  assert.match(r.stderr, /mint catch-up NOT LANDED — the town clone moved since this tick's arrival/);
+  const theirs = fx.g("-C", fx.origin, "rev-parse", "main").trim();
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD").trim(), theirs, "the resident's commit is the clone's head, untouched");
+  assert.equal(fx.g("-C", fx.town, "log", "-1", "--format=%s").trim(), "a resident's letter");
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2"], "the stale plan's lines never landed");
+  assert.equal(readFileSync(join(fx.town, "WHITE_PAGES", "a-room", "letter.md"), "utf8"), "a supper-walk letter\n");
+  assert.equal(status(fx), "");
+  assert.deepEqual(verdicts(fx), [arrived], "the sparks hear the arrival's verdict, which the moved clone no longer is: a due completion waits");
+
+  const r2 = run(fx, PAYMENTS);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.deepEqual(steps(receipts(fx)[1]), GREEN);
+  assert.deepEqual(ORIGIN_LEDGER(fx), [
+    "row 1", "row 2",
+    "2 → little-bird after:row 2",
+    "3 → wayward-archivist after:2 → little-bird after:row 2",
+  ], "each owed payment once, decided again from the new head");
+  assert.equal(fx.g("-C", fx.origin, "show", "main:WHITE_PAGES/a-room/letter.md").trim(), "a supper-walk letter", "the resident's letter stands on main");
+  assert.deepEqual(divergence(fx), { ahead: 0, behind: 0 });
+});
+
+test("POS-1166 · STAMP_LINES=store: another writer lands during the plan: the landing refuses moved, the store lands nothing", { skip: flockSkip }, async () => {
+  const fx = fixture(["row 1", "row 2"], { realFlock: true });
+  const r = await whileVerifying(fx, { STAMP_LINES: "store", STUB_APPEND: "store row 3" }, RESIDENT_WRITE);
+  assert.equal(r.competitor.status, 0, r.competitor.stderr);
+  assert.equal(r.code, 0, r.stderr);
+  // the store's plan ran the full verify over its own signed lines (--prepare), so the strict verify had no new bytes to read
+  assert.deepEqual(steps(receipt(fx)), { ...GREEN, verify: "ok:no-change", commit: "refused:moved", push: "notrun", sync: "notrun" });
+  assert.equal(calls(fx).includes("land"), false, "the store's landing never ran against a moved clone");
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2"]);
+  assert.equal(status(fx), "");
+});
+
+test("POS-1166 · a clone holding changes nobody committed at arrival: mint refused prereq:clean_clone, nothing verified against it, the change left as it was", { skip }, () => {
+  const fx = fixture();
+  write(fx.town, { "WHITE_PAGES/ADDRESS.md": "the town's addresses\n" });
+  fx.g("-C", fx.town, "add", "-A");
+  fx.g("-C", fx.town, "commit", "-qm", "addresses");
+  fx.g("-C", fx.town, "push", "-q");
+  write(fx.town, { "WHITE_PAGES/ADDRESS.md": "the town's addresses, half-edited by hand\n" });
+  const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
+  const r = run(fx, { ...OWED, STUB_WELCOME: "a welcome" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(steps(receipt(fx)), {
+    ...GREEN, mint: "refused:prereq:clean_clone", welcome: "notrun", invite: "notrun", bugstage: "notrun", ballots: "notrun",
+    verify: "notrun", commit: "notrun", push: "notrun", sync: "notrun", rollback: "ok:not-needed",
+  });
+  assert.match(r.stderr, /changes nobody committed at arrival/);
+  assert.equal(calls(fx).includes("verify"), false, "no verdict about a view that is not a commit");
+  assert.deepEqual(verdicts(fx), ["unverified"]);
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
+  assert.equal(status(fx), "M WHITE_PAGES/ADDRESS.md", "the hand's change is not the tick's to undo");
 });
 
 // ── THE WORLD STEP: A RECEIPT, AND THE ONLY CHILD WITH A STORE PASSWORD (review-593 a, c) ──

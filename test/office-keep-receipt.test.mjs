@@ -117,6 +117,8 @@ const OFFICE_FILES = {
   // POS-341: the arrival check is the office's owed-tolerant verify, the REAL
   // tool, over the town's stub verify above (which records "verify" in the trail)
   "tools/stamp-verify-owed.mjs": readFileSync(join(OFFICE, "tools", "stamp-verify-owed.mjs"), "utf8"),
+  // POS-1166: the operator's read-only dry pass, the REAL tool, over the same stub verify
+  "tools/keep-dry-pass.mjs": readFileSync(join(OFFICE, "tools", "keep-dry-pass.mjs"), "utf8"),
   "deploy/registry-file.mjs": plain("registry", `
 import { writeFileSync } from "node:fs";
 writeFileSync(process.argv[2], "{}\\n");`),
@@ -1048,6 +1050,39 @@ test("POS-1166 · a clone holding changes nobody committed at arrival: mint refu
   assert.deepEqual(verdicts(fx), ["unverified"]);
   assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
   assert.equal(status(fx), "M WHITE_PAGES/ADDRESS.md", "the hand's change is not the tick's to undo");
+});
+
+// The operator's read-only dry pass over prod's real clone (tools/keep-dry-pass.mjs): the old view's verdict against the
+// snapshot's, what the snapshot cannot see, and its cost; the clone itself is never written.
+test("POS-1166 · the dry pass: the same verdict on a clean clone; an untracked room is counted as unseen; a tracked change nobody committed is named, and a verdict it alone made differs", { skip }, () => {
+  const fx = fixture();
+  // the fixture office's own pins, as the tick's env has them (no TOWN_PINS_DIR)
+  const { TOWN_PINS_DIR: _harness, ...base } = process.env;
+  const dry = () => spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs"), "--town", fx.town, "--json"],
+    { encoding: "utf8", env: { ...base, ...GIT_ENV, TMPDIR: fx.tmp, STUB_CALLS: join(fx.root, "calls.txt") } });
+  const head = fx.g("-C", fx.town, "rev-parse", "HEAD").trim();
+  const clean = dry();
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  const c = JSON.parse(clean.stdout);
+  assert.equal(c.head, head);
+  assert.equal(c.plan, "runs");
+  assert.deepEqual([c.same_verdict, c.same_output, c.old_view.rc, c.snapshot_view.rc, c.unseen_by_snapshot, c.moved], [true, true, 0, 0, 0, false], clean.stdout);
+  assert.ok(c.snapshot_ms >= 0 && c.checkout_kib > 0);
+
+  write(fx.town, { "WHITE_PAGES/a-room/letter.md": "a room nobody committed\n" });
+  const room = JSON.parse(dry().stdout);
+  assert.deepEqual([room.plan, room.unseen_by_snapshot, room.unseen_paths, room.same_verdict], ["runs", 1, ["WHITE_PAGES/a-room/letter.md"], true]);
+
+  write(fx.town, { [LEDGER]: "row 1\nrow 2\na hand's line, RED\n" });
+  const before = status(fx);
+  const dirty = dry();
+  assert.equal(dirty.status, 1, "the working tree is red, the commit the snapshot holds is green: the verdicts differ");
+  const d = JSON.parse(dirty.stdout);
+  assert.deepEqual([d.plan, d.tracked_changes, d.tracked_paths, d.old_view.rc, d.snapshot_view.rc], ["refused prereq:clean_clone", 1, [` M ${LEDGER}`], 1, 0]);
+  assert.equal(status(fx), before, "read-only: the clone is exactly as it was");
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD").trim(), head);
+  assert.deepEqual(tmpLeft(fx), [], "the snapshot is the pass's own, and gone");
+  assert.equal(spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs")], { encoding: "utf8" }).status, 2, "usage");
 });
 
 // ── THE WORLD STEP: A RECEIPT, AND THE ONLY CHILD WITH A STORE PASSWORD (review-593 a, c) ──

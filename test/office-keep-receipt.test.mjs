@@ -96,6 +96,9 @@ trail("verify");
 // POS-1166 FIX: the commit each verify read (its cwd is the snapshot it verifies), so a test can hold every completion to a verified head
 { const { execFileSync } = await import("node:child_process");
   try { appendFileSync(process.env.STUB_CALLS + ".verified", execFileSync(${JSON.stringify(which("git") ?? "git")}, ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() + "\\n"); } catch {} }
+// POS-1166 FIX-c205: the checkouts SNAP holds while this verify runs ("<this one>:<every checkout beside it>"), for the peak
+{ const { readdirSync, existsSync } = await import("node:fs"); const { dirname, basename, join } = await import("node:path");
+  try { const up = dirname(process.cwd()); appendFileSync(process.env.STUB_CALLS + ".checkouts", basename(process.cwd()) + ":" + readdirSync(up).filter((d) => existsSync(join(up, d, ".git"))).sort().join(",") + "\\n"); } catch {} }
 // POS-1166: the deliberately slow full verifier (STUB_VERIFY_MS); STUB_VERIFY_MARK says it has begun
 if (process.env.STUB_VERIFY_MS) { appendFileSync(process.env.STUB_VERIFY_MARK, "x"); await new Promise((r) => setTimeout(r, Number(process.env.STUB_VERIFY_MS))); }
 // POS-1166 FIX: a verify that never finishes (an OOM kill), only for the repo whose path holds the given text. "parent:" kills
@@ -272,9 +275,12 @@ console.log(process.env.STUB_ENDINGS_FAIL ? "endings: NOT ended (non-fatal) — 
     "",
   ].join("\n"),
   "deploy/publish-windows.mjs": plain("publish", `
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import { join, dirname, basename } from "node:path";
 const out = process.argv[process.argv.indexOf("--out") + 1];
+// POS-1166 FIX-c205: the checkouts SNAP holds while the panes publish (the panes' own, and any scratch left behind)
+{ const t = process.argv[process.argv.indexOf("--town") + 1], up = dirname(t);
+  try { appendFileSync(process.env.STUB_CALLS + ".checkouts", basename(t) + ":" + readdirSync(up).filter((d) => existsSync(join(up, d, ".git"))).sort().join(",") + "\\n"); } catch {} }
 if (!(process.env.STUB_FAIL || "").split(",").includes("publish")) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, "published"), "yes\\n"); }`),
 };
 
@@ -1131,6 +1137,9 @@ test("POS-1166 FIX · three staked events and a free one due: all complete in ON
   assert.match(r.stderr, /town lock held \d+ ms \(sparks round 2\)/);
   assert.doesNotMatch(r.stderr, /sparks round 3/);
   assert.equal(status(fx), "");
+  // THE PEAK (FIX-c205): one scratch checkout at a time. Each verify runs with only its own checkout in SNAP (the plan's is let
+  // go before the rounds, each round's before the next), and the panes publish beside no scratch at all.
+  assert.deepEqual(lines(fx, "checkouts"), ["work:work", "work:work", "sparks-1:sparks-1", "sparks-2:sparks-2", "town:town"]);
 });
 
 test("POS-1166 FIX · a completion that leaves the ledger red: the round's verify finds it, the next staked event refuses (ledger-red), nothing signs onto it", { skip }, () => {

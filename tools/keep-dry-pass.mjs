@@ -12,8 +12,10 @@
 //     while there are any), and the unlanded mint record (prereq:unlanded);
 //   · what the snapshot cannot see that the clone's working tree holds: untracked or ignored paths under the verifier's
 //     inputs (WHITE_PAGES/, tools/, ECONOMY-DIALS.json), counted and the first 20 named;
-//   · the snapshot's cost (clone and checkout, ms) and its checkout's size (KiB, without .git; the tick holds two such
-//     checkouts in its SNAP at once, the plan's and the panes');
+//   · the snapshot's cost (clone and checkout, ms) and its checkout's size (KiB, without .git). The tick holds ONE such
+//     checkout at a time: the plan's, then each sparks round's, then the panes', each let go once nothing reads it (office-keep.sh
+//     § keep_release), so its peak is one checkout, plus the clones' .git directories (hardlinked objects when TMPDIR is on the
+//     town clone's filesystem; copied otherwise);
 //   · the same office's stamp-verify-owed over the working tree (the old view) and over the snapshot (the new), each timed;
 //     same exit and same output is the parity.
 //

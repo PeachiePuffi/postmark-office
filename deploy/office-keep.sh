@@ -194,6 +194,10 @@ KEEP_VERDICT="$SNAP/verdict"
 KEEP_CANDIDATE="$SNAP/candidate.ledger"
 KEEP_MINT_PLAN="$SNAP/mint-plan.json"
 KEEP_WORK="$SNAP/work"
+# A scratch checkout (about 540 MiB on the box's town) is let go the moment nothing reads it any more, off the lock: the plan's
+# once its candidate and plan files are written, each sparks round's once its verdict is saved. So SNAP holds ONE checkout at a
+# time (the plan's, then each round's, then the panes'), never one per round. Only paths under SNAP, as keep_finish's own.
+keep_release() { case "$1" in "$SNAP"/?*) rm -rf -- "$1" ;; esac; }
 keep_now_ms() { date +%s%3N 2>/dev/null || echo x; }
 # One journal line per hold, measured the same way each time: from the lock's grant to its release.
 keep_held() {
@@ -204,7 +208,9 @@ keep_held() {
 # HEAD. Exit 1 when a read fails, which no caller ever takes for clean.
 keep_view() {
   kv_head="$(git -C "$TOWN_CLONE" rev-parse HEAD 2>/dev/null)" || return 1
-  kv_dirty="$(git -C "$TOWN_CLONE" status --porcelain --untracked-files=no 2>/dev/null)" || return 1
+  # --no-optional-locks: a plain status refreshes and saves the index under .git/index.lock, and the sparks rounds read this view
+  # OFF the town lock, where that would bounce a resident's `git add` with "index.lock exists" (tools/clone-state.mjs, src/write.mjs)
+  kv_dirty="$(git -C "$TOWN_CLONE" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null)" || return 1
   kv_dir="$(git -C "$TOWN_CLONE" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
   kv_rec=none
   [ -s "$kv_dir/$KEEP_UNLANDED_NAME" ] && kv_rec=unlanded
@@ -542,6 +548,8 @@ keep_last_hold() {
       keep_step sync ok no-change
     fi
   ) || echo "[office-keep] mint catch-up FAILED (non-fatal) — the plan's lines above name why; nothing reached the town clone" >&2
+# the plan's checkout is read by nothing after this (the landing takes $KEEP_CANDIDATE and $KEEP_MINT_PLAN): let it go, off the lock
+keep_release "$KEEP_WORK"
 
 # ── THE LANDING, UNDER THE LOCK AGAIN, SHORT (POS-1166) ──────────────────────
 # Only the candidate's exact verified bytes, only onto the shared clone's unchanged arrival view; then the sparks and the Hearth
@@ -704,6 +712,8 @@ while [ "$(cat "$SNAP/sparks.rc" 2>/dev/null || echo none)" = 5 ] && [ ! -e "$SN
     else
       ks_rc=prep
     fi
+    # the round's checkout is done the moment its verify returns: only the verdict below is used after this
+    keep_release "$ks_dir"
     case "$ks_rc" in
       0) echo "$ks_head" > "$KEEP_VERDICT" ;;
       1) echo red > "$KEEP_VERDICT" ;;

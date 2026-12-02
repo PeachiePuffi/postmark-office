@@ -212,6 +212,66 @@ keep_view() {
   printf '%s %s %s\n' "$kv_head" "$kv_clean" "$kv_rec"
 }
 
+# ── the staked events that ended become sparks (POS-1035; call 22) ──────────
+# Under the town lock, and AFTER the mint has committed, pushed and
+# synced: each completion signs its own two lines, lands them in its own
+# store transaction and commits them itself, and one that cannot land puts
+# its lines back — true only on a clean ledger, so the pass refuses a dirty
+# one (exit 3) and the next tick asks again. And no completion signs onto a
+# ledger the mint would not: the pass is handed the tick's verdict (POS-1166),
+# the commit verified whole OFF the lock (by the plan, the landing, or a sparks
+# round), or `red`, and a completion signs only while the clone IS that
+# clean commit; otherwise it waits (exit 5) for a sparks round to verify the
+# new head, and nothing is verified under the lock. A red ledger is refused
+# (exit 4). A quiet tick (nothing due) asks nothing. Non-fatal.
+# A free event (posted before events were staked) makes its rooms' drafts only when it ends after EVENT_DRAFTS_FROM, one UTC
+# instant in the unit's env file (/etc/postmark-office.env), set once at deploy (POS-1035/e; Wright 04:58:48Z). Unset: none.
+# Run under the lock; leaves sparks_rc, and $SNAP/sparks.rc and $SNAP/sparks.progress (moved: a completion landed) for the rounds.
+keep_sparks() {
+  ks_before="$(git -C "$TOWN_CLONE" rev-parse HEAD 2>/dev/null || echo none)"
+  sparks_rc=0
+  node /srv/postmark-office/deploy/event-sparks-pass.mjs \
+      --town "$TOWN_CLONE" --key /srv/postmark-office/stamp-key.pem --world "$WORLD_CLONE" --registry "$REGISTRY_FILE" \
+      --verified-head "$(cat "$KEEP_VERDICT" 2>/dev/null || echo unverified)" \
+      ${EVENT_DRAFTS_FROM:+--drafts-from "$EVENT_DRAFTS_FROM"} || sparks_rc=$?
+  echo "$sparks_rc" > "$SNAP/sparks.rc"
+  if [ "$(git -C "$TOWN_CLONE" rev-parse HEAD 2>/dev/null || echo none)" != "$ks_before" ]; then echo moved > "$SNAP/sparks.progress"; else echo idle > "$SNAP/sparks.progress"; fi
+  case "$sparks_rc" in
+    0) keep_step sparks ok ;;
+    3) keep_step sparks skip prereq:clean_ledger ;;
+    5) keep_step sparks skip prereq:verified_head
+       echo "[office-keep] event sparks WAIT — a staked completion met a head this tick has not verified (one landed before it moves the clone); the tick verifies the new head off the lock and asks again" >&2 ;;
+    4) keep_step sparks refused ledger-red
+       echo "[office-keep] event sparks OFF — the ledger is red (stamp-verify above names the line), so no completion signs onto it; the next tick asks again" >&2 ;;
+    *) keep_step sparks refused "exit:$sparks_rc"
+       echo "[office-keep] event-sparks pass had refusals (non-fatal) — the next tick asks again" >&2 ;;
+  esac
+}
+# ── a merged Hearth design joins the Hearth ballot, and its entry pay is queued (STAR-237) ──
+# Darko, 2026-11-22: "for the ballot, why doesn't it automatically appear?" / "yes pleae". Under the town lock, in the tick's last
+# hold, AFTER the mint, the sparks and every other write to the clone have landed: each merged design on the town's main (a folder of
+# PROJECTS/household-hearths with a hearth.html, its author bound to a resident) that is not yet a candidate of the Hearth ballot
+# joins it through the ballot's own amend act (the office's hand, in the act log), in one amend and one town commit, but only
+# while the ballot's join window allows: the design's merge day (New York) on or before its join-through day AND the run day on
+# or before join-through + 1 day (a day's grace for a merge late on the last day); after that nothing joins. Then the Hearth quest's pass is PLANNED, never run (POS-632: Wright reads every owed entry and
+# applies by hand; tools/quest-pay-plan.mjs refuses the tick by design): what it finds owed is raised as ONE row for the
+# operator, a file beside the receipt log with the entries, the households and the digest, and the receipt says
+# `ok owed:hearth_entry`. Exit 0 nothing owed · 4 owed, row raised (still ok) · anything else refused. Non-fatal: the next tick asks again.
+# Then the head the panes publish: after every landing above (POS-1166), never the pre-mint view. A commit does not change, so the
+# snapshot itself is cloned at it after the lock is let go.
+keep_last_hold() {
+  hj_rc=0
+  node /srv/postmark-office/deploy/hearth-joins.mjs --town "$TOWN_CLONE" --owed "$(dirname "$KEEP_LOG")/hearth-entry-owed.json" || hj_rc=$?
+  case "$hj_rc" in
+    0) keep_step hearth_joins ok ;;
+    4) keep_step hearth_joins ok owed:hearth_entry
+       echo "[office-keep] the Hearth entry pay is OWED — the row and its digest are in $(dirname "$KEEP_LOG")/hearth-entry-owed.json; Wright reads each entry and applies by hand (POS-632)" >&2 ;;
+    *) keep_step hearth_joins refused "exit:$hj_rc"
+       echo "[office-keep] hearth joins had refusals (non-fatal) — the lines above name each one; the next tick asks again" >&2 ;;
+  esac
+  git -C "$TOWN_CLONE" rev-parse HEAD > "$SNAP/published.head" || { keep_rc=$?; keep_step snapshot refused "exit:$keep_rc"; exit "$keep_rc"; }
+}
+
 # ── under the lock: mutate + snapshot (seconds) ──────────────────────────────
 # The world clone gets FETCH, never pull: its checkout is the write pen's
 # (ensureDraftCheckout reseats it per-write), and a pen branch diverged from a
@@ -608,58 +668,68 @@ keep_view() {
     keep_step rollback ok not-needed
   ) || echo "[office-keep] mint catch-up FAILED (non-fatal) — the lines above name why; the town clone holds nothing of it (git -C $TOWN_CLONE status)" >&2
   fi
-  # ── the staked events that ended become sparks (POS-1035; call 22) ──────────
-  # Still under the town lock, and AFTER the mint has committed, pushed and
-  # synced: each completion signs its own two lines, lands them in its own
-  # store transaction and commits them itself, and one that cannot land puts
-  # its lines back — true only on a clean ledger, so the pass refuses a dirty
-  # one (exit 3) and the next tick asks again. And no completion signs onto a
-  # ledger the mint would not: the pass is handed this tick's verdict (POS-1166),
-  # the commit the plan or the landing verified whole OFF the lock, or `red`, and
-  # a completion signs only while the clone IS that clean commit; otherwise it
-  # waits for the next tick (exit 5), and nothing is verified under the lock. A
-  # red ledger is refused (exit 4). A quiet tick (nothing due) asks nothing. Non-fatal.
-  # A free event (posted before events were staked) makes its rooms' drafts only when it ends after EVENT_DRAFTS_FROM, one UTC
-  # instant in the unit's env file (/etc/postmark-office.env), set once at deploy (POS-1035/e; Wright 04:58:48Z). Unset: none.
-  sparks_rc=0
-  node /srv/postmark-office/deploy/event-sparks-pass.mjs \
-      --town "$TOWN_CLONE" --key /srv/postmark-office/stamp-key.pem --world "$WORLD_CLONE" --registry "$REGISTRY_FILE" \
-      --verified-head "$(cat "$KEEP_VERDICT" 2>/dev/null || echo unverified)" \
-      ${EVENT_DRAFTS_FROM:+--drafts-from "$EVENT_DRAFTS_FROM"} || sparks_rc=$?
-  case "$sparks_rc" in
-    0) keep_step sparks ok ;;
-    3) keep_step sparks skip prereq:clean_ledger ;;
-    5) keep_step sparks skip prereq:verified_head
-       echo "[office-keep] event sparks WAIT — the town clone is not the commit this tick verified, so a due completion waits for the next tick's own verdict" >&2 ;;
-    4) keep_step sparks refused ledger-red
-       echo "[office-keep] event sparks OFF — the ledger is red (stamp-verify above names the line), so no completion signs onto it; the next tick asks again" >&2 ;;
-    *) keep_step sparks refused "exit:$sparks_rc"
-       echo "[office-keep] event-sparks pass had refusals (non-fatal) — the next tick asks again" >&2 ;;
-  esac
-  # ── a merged Hearth design joins the Hearth ballot, and its entry pay is queued (STAR-237) ──
-  # Darko, 2026-11-22: "for the ballot, why doesn't it automatically appear?" / "yes pleae". Still under the town lock and
-  # AFTER the mint, the sparks and every other write to the clone have landed: each merged design on the town's main (a folder of
-  # PROJECTS/household-hearths with a hearth.html, its author bound to a resident) that is not yet a candidate of the Hearth ballot
-  # joins it through the ballot's own amend act (the office's hand, in the act log), in one amend and one town commit, but only
-  # while the ballot's join window allows: the design's merge day (New York) on or before its join-through day AND the run day on
-  # or before join-through + 1 day (a day's grace for a merge late on the last day); after that nothing joins. Then the Hearth quest's pass is PLANNED, never run (POS-632: Wright reads every owed entry and
-  # applies by hand; tools/quest-pay-plan.mjs refuses the tick by design): what it finds owed is raised as ONE row for the
-  # operator, a file beside the receipt log with the entries, the households and the digest, and the receipt says
-  # `ok owed:hearth_entry`. Exit 0 nothing owed · 4 owed, row raised (still ok) · anything else refused. Non-fatal: the next tick asks again.
-  hj_rc=0
-  node /srv/postmark-office/deploy/hearth-joins.mjs --town "$TOWN_CLONE" --owed "$(dirname "$KEEP_LOG")/hearth-entry-owed.json" || hj_rc=$?
-  case "$hj_rc" in
-    0) keep_step hearth_joins ok ;;
-    4) keep_step hearth_joins ok owed:hearth_entry
-       echo "[office-keep] the Hearth entry pay is OWED — the row and its digest are in $(dirname "$KEEP_LOG")/hearth-entry-owed.json; Wright reads each entry and applies by hand (POS-632)" >&2 ;;
-    *) keep_step hearth_joins refused "exit:$hj_rc"
-       echo "[office-keep] hearth joins had refusals (non-fatal) — the lines above name each one; the next tick asks again" >&2 ;;
-  esac
-  # The head the panes publish: after every landing above (POS-1166), never the pre-mint view. A commit does not change, so the
-  # snapshot itself is cloned at it after the lock is let go.
-  git -C "$TOWN_CLONE" rev-parse HEAD > "$SNAP/published.head" || { keep_rc=$?; keep_step snapshot refused "exit:$keep_rc"; exit "$keep_rc"; }
+  keep_sparks
+  # no staked completion waits: this is the tick's last hold, and the Hearth joins and the published head close it. One that
+  # waits is asked again in the sparks rounds below, and the last of those holds closes the tick instead.
+  if [ "$sparks_rc" != 5 ]; then keep_last_hold; fi
   keep_held landing "$held_from"
 ) 9>>"$LOCK"
+
+# ── THE SPARKS ROUNDS, THE DUE BATCH IN ONE TICK (POS-1166 FIX, Rivet 16:35Z) ──
+# A staked completion lands its own commit, so the next staked one meets a head the tick's verdict was not about, and waits
+# (the pass's exit 5) while the pass still takes every free, held or refused row. Each round verifies the clone's NEW head as
+# the old per-completion arrival check did (tools/stamp-verify-owed.mjs, the same predicate as src/event-sparks.mjs §
+# ledgerArrivalRed), but OFF the lock, on a snapshot of exactly that commit, then retakes the lock and runs the pass with that
+# verdict: so every staked completion signs onto a head verified whole, and no full verify runs under the lock. The rounds end
+# when nothing waits; when the clone is not a clean commit with no unlanded record (no verdict could stand for it); when the
+# verify did not give a verdict (a pin stop, a check the office could not prepare); or after two rounds in a row in which no
+# completion landed (another writer kept moving the clone): what still waits is asked on the next tick. The last hold closes
+# the tick (the Hearth joins, the published head), as the landing's would have.
+ks_round=0
+ks_idle=0
+while [ "$(cat "$SNAP/sparks.rc" 2>/dev/null || echo none)" = 5 ] && [ ! -e "$SNAP/sparks.done" ]; do
+  ks_round=$((ks_round + 1))
+  ks_final="" ks_head="" ks_clean="" ks_rec=""
+  keep_view > "$SNAP/sparks.view" 2>/dev/null || : > "$SNAP/sparks.view"
+  read -r ks_head ks_clean ks_rec < "$SNAP/sparks.view" || true
+  if [ -z "$ks_head" ] || [ "$ks_clean $ks_rec" != "clean none" ]; then
+    ks_final="the town clone is not a clean commit with no unlanded record, so no verdict could stand for it"
+  elif [ "$ks_idle" -ge 2 ]; then
+    ks_final="two rounds landed no completion (another writer keeps moving the clone)"
+  else
+    ks_dir="$SNAP/sparks-$ks_round"
+    ks_rc=0
+    if git clone --local --no-checkout --quiet "$TOWN_CLONE" "$ks_dir" && git -C "$ks_dir" checkout --quiet -B main "$ks_head"; then
+      ( cd "$ks_dir" && node /srv/postmark-office/tools/stamp-verify-owed.mjs --registry "$REGISTRY_FILE" ) || ks_rc=$?
+    else
+      ks_rc=prep
+    fi
+    case "$ks_rc" in
+      0) echo "$ks_head" > "$KEEP_VERDICT" ;;
+      1) echo red > "$KEEP_VERDICT" ;;
+      *) ks_final="the verify of the new head gave no verdict (exit $ks_rc: a pin stop, or a check the office could not prepare)" ;;
+    esac
+  fi
+  (
+    flock -w 300 9 || { keep_rc=$?; keep_step lock refused "exit:$keep_rc"; exit "$keep_rc"; }
+    held_from="$(keep_now_ms)"
+    if [ -n "$ks_final" ]; then
+      echo "[office-keep] event sparks WAIT — $ks_final; the staked completions left wait for the next tick" >&2
+      keep_last_hold
+      : > "$SNAP/sparks.done"
+    else
+      keep_sparks
+      # the second round in a row that landed nothing is the last; so is any round in which nothing waits any more
+      if [ "$sparks_rc" != 5 ] || { [ "$(cat "$SNAP/sparks.progress")" = idle ] && [ "$ks_idle" -ge 1 ]; }; then
+        keep_last_hold
+        : > "$SNAP/sparks.done"
+      fi
+    fi
+    keep_held "sparks round $ks_round" "$held_from"
+  ) 9>>"$LOCK"
+  if [ "$(cat "$SNAP/sparks.progress" 2>/dev/null)" = moved ]; then ks_idle=0; else ks_idle=$((ks_idle + 1)); fi
+  : > "$SNAP/sparks.progress"
+done
 # THE PUBLICATION SNAPSHOT, OFF THE LOCK (POS-1166): seconds of checkout that no resident's write waits on any more
 git clone --local --no-checkout --quiet "$TOWN_CLONE" "$SNAP/town" \
   && git -C "$SNAP/town" checkout --quiet -B main "$(cat "$SNAP/published.head")" \

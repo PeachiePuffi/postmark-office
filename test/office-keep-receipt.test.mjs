@@ -93,6 +93,9 @@ export async function registryFromArgv(argv) {
 import { readFileSync } from "node:fs";
 import "./registry-source.mjs";
 trail("verify");
+// POS-1166 FIX: the commit each verify read (its cwd is the snapshot it verifies), so a test can hold every completion to a verified head
+{ const { execFileSync } = await import("node:child_process");
+  try { appendFileSync(process.env.STUB_CALLS + ".verified", execFileSync(${JSON.stringify(which("git") ?? "git")}, ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() + "\\n"); } catch {} }
 // POS-1166: the deliberately slow full verifier (STUB_VERIFY_MS); STUB_VERIFY_MARK says it has begun
 if (process.env.STUB_VERIFY_MS) { appendFileSync(process.env.STUB_VERIFY_MARK, "x"); await new Promise((r) => setTimeout(r, Number(process.env.STUB_VERIFY_MS))); }
 // POS-1166 FIX: a verify that never finishes (an OOM kill), only for the repo whose path holds the given text. "parent:" kills
@@ -173,7 +176,34 @@ const town = process.argv[process.argv.indexOf("--town") + 1];
 appendFileSync(process.env.STUB_CALLS + ".verdict", process.argv[process.argv.indexOf("--verified-head") + 1] + "\\n");
 const dirty = execFileSync(${JSON.stringify(which("git") ?? "git")}, ["-C", town, "status", "--porcelain", "--", ${JSON.stringify(LEDGER)}], { encoding: "utf8" }).trim();
 if (dirty) { console.error("[event-sparks] the stamp ledger holds lines nobody committed — stub"); process.exit(3); }
-if (process.env.STUB_SPARKS_RC) process.exit(Number(process.env.STUB_SPARKS_RC)); // the pass's own exit, as the shell maps it`),
+if (process.env.STUB_SPARKS_RC) process.exit(Number(process.env.STUB_SPARKS_RC)); // the pass's own exit, as the shell maps it
+// POS-1166 FIX: the due batch, as the real pass takes it. STUB_SPARKS_DUE names staked events in due order; each not yet in the
+// ledger completes (a chained "spark <name>" line, committed and pushed by itself) only while HEAD is the verdict handed in,
+// else it waits; the pass goes on, and every STUB_SPARKS_FREE event is taken (once, recorded) in the same call. Exit 5 if a
+// staked one waited, 4 on a red verdict. STUB_SPARKS_STUCK answers 5 every call, landing nothing (a clone kept moving).
+if (process.env.STUB_SPARKS_STUCK) process.exit(5);
+if (process.env.STUB_SPARKS_DUE || process.env.STUB_SPARKS_FREE) {
+  const { readFileSync, existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const g = (...a) => execFileSync(${JSON.stringify(which("git") ?? "git")}, ["-C", town, ...a], { encoding: "utf8" }).trim();
+  const verified = process.argv[process.argv.indexOf("--verified-head") + 1];
+  const log = process.env.STUB_CALLS + ".sparked";
+  const done = existsSync(log) ? readFileSync(log, "utf8") : "";
+  for (const f of (process.env.STUB_SPARKS_FREE || "").split("|").filter(Boolean)) if (!done.includes("free " + f + " ")) appendFileSync(log, "free " + f + " " + g("rev-parse", "HEAD") + "\\n");
+  let waited = 0;
+  for (const name of (process.env.STUB_SPARKS_DUE || "").split("|").filter(Boolean)) {
+    const held = readFileSync(join(town, ${JSON.stringify(LEDGER)}), "utf8").split("\\n").filter(Boolean);
+    if (held.some((l) => l.startsWith("spark " + name + " after:"))) continue;
+    if (verified === "red") process.exit(4);
+    const head = g("rev-parse", "HEAD");
+    if (verified !== head) { waited += 1; continue; }
+    appendFileSync(join(town, ${JSON.stringify(LEDGER)}), "spark " + name + " after:" + held[held.length - 1] + "\\n");
+    g("commit", "-qam", "spark: " + name);
+    g("push", "-q");
+    appendFileSync(log, "staked " + name + " " + head + "\\n");
+  }
+  process.exit(waited ? 5 : 0);
+}`),
   // The Hearth joins (STAR-237), right after the sparks and before the snapshot: its own exit, as the shell maps it (0 ok, 4 ok and owed, else refused)
   "deploy/hearth-joins.mjs": plain("hearth_joins", `
 if (process.env.STUB_HEARTH_RC) process.exit(Number(process.env.STUB_HEARTH_RC));`),
@@ -1070,6 +1100,73 @@ test("POS-1166 · a clone holding changes nobody committed at arrival: mint refu
   assert.deepEqual(verdicts(fx), ["unverified"]);
   assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
   assert.equal(status(fx), "M WHITE_PAGES/ADDRESS.md", "the hand's change is not the tick's to undo");
+});
+
+// ── POS-1166 FIX (Rivet 16:35Z): THE DUE BATCH STAYS IN ONE TICK ─────────────
+// b649 let a tick complete one staked event: the first completion moved the head, and every later one waited for the next tick.
+// The sparks rounds verify each new head off the lock and hand the pass that verdict, so the batch completes in the tick, and
+// each staked completion signs onto a head a full verify read (the old per-completion arrival check, moved off the lock).
+const lines = (fx, name) => (existsSync(join(fx.root, `calls.txt.${name}`)) ? readFileSync(join(fx.root, `calls.txt.${name}`), "utf8").trim().split("\n") : []);
+const DUE = { STUB_SPARKS_DUE: "a|b|c", STUB_SPARKS_FREE: "f" };
+
+test("POS-1166 FIX · three staked events and a free one due: all complete in ONE tick, each staked one on a head verified whole, the free one in the first pass", { skip }, () => {
+  const fx = fixture();
+  const r = run(fx, { ...OWED, ...DUE });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(steps(receipt(fx)), GREEN, "the batch is done: sparks ok, then the Hearth joins in the last hold");
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "mint row 3", "spark a after:mint row 3", "spark b after:spark a after:mint row 3",
+    "spark c after:spark b after:spark a after:mint row 3"], "each staked event once, in due order, in this tick");
+  const sparked = lines(fx, "sparked");
+  assert.equal(sparked[0].split(" ").slice(0, 2).join(" "), "free f", "the free event is taken in the first pass, before any round");
+  const staked = sparked.filter((l) => l.startsWith("staked ")).map((l) => { const [, name, head] = l.split(" "); return { name, head }; });
+  assert.deepEqual(staked.map((s) => s.name), ["a", "b", "c"]);
+  // a signed onto the landed mint commit (the plan verified its exact tree); b and c each onto a head a round's full verify read
+  const verified = lines(fx, "verified");
+  for (const s of staked.slice(1)) assert.ok(verified.includes(s.head), `${s.name} signed onto ${s.head}, which a full verify read: ${verified.join(", ")}`);
+  assert.equal(calls(fx).filter((c) => c === "verify").length, 4, "the plan's two verifies, then one per round (two rounds), never one under the lock");
+  assert.equal(calls(fx).filter((c) => c === "sparks").length, 3, "the landing's pass and one per round");
+  const order = calls(fx).filter((c) => ["sparks", "hearth_joins"].includes(c));
+  assert.deepEqual(order, ["sparks", "sparks", "sparks", "hearth_joins"], "the Hearth joins once, in the last hold, after every completion");
+  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 1\)/);
+  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 2\)/);
+  assert.doesNotMatch(r.stderr, /sparks round 3/);
+  assert.equal(status(fx), "");
+});
+
+test("POS-1166 FIX · a completion that leaves the ledger red: the round's verify finds it, the next staked event refuses (ledger-red), nothing signs onto it", { skip }, () => {
+  const fx = fixture();
+  const r = run(fx, { ...OWED, STUB_SPARKS_DUE: "a RED|b" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(steps(receipt(fx)), { ...GREEN, sparks: "refused:ledger-red" });
+  assert.deepEqual(lines(fx, "sparked").map((l) => l.split(" ")[1]), ["a"], "b never signed");
+  assert.equal(ORIGIN_LEDGER(fx).some((l) => l.startsWith("spark b")), false);
+  assert.equal(calls(fx).filter((c) => c === "hearth_joins").length, 1, "the tick still closes: the Hearth joins in its last hold");
+});
+
+test("POS-1166 FIX · rounds that land nothing (the clone kept moving) stop after two: what waits is asked on the next tick, and the tick closes", { skip }, () => {
+  const fx = fixture();
+  const r = run(fx, { ...OWED, STUB_SPARKS_STUCK: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(steps(receipt(fx)), { ...GREEN, sparks: "skip:prereq:verified_head" });
+  assert.equal(calls(fx).filter((c) => c === "sparks").length, 3, "the landing's pass and two idle rounds, then no more");
+  assert.equal(calls(fx).filter((c) => c === "hearth_joins").length, 1);
+  assert.ok(published(fx));
+});
+
+test("POS-1166 FIX · a clone dirty at arrival: no round is tried (no verdict could stand for it), and the tick closes", { skip }, () => {
+  const fx = fixture();
+  write(fx.town, { "WHITE_PAGES/ADDRESS.md": "addresses\n" });
+  fx.g("-C", fx.town, "add", "-A");
+  fx.g("-C", fx.town, "commit", "-qm", "addresses");
+  fx.g("-C", fx.town, "push", "-q");
+  write(fx.town, { "WHITE_PAGES/ADDRESS.md": "addresses, half-edited by hand\n" });
+  const r = run(fx, { ...DUE });
+  assert.equal(r.status, 0, r.stderr);
+  const s = steps(receipt(fx));
+  assert.deepEqual([s.mint, s.sparks, s.hearth_joins], ["refused:prereq:clean_clone", "skip:prereq:verified_head", "ok"]);
+  assert.equal(calls(fx).includes("verify"), false, "nothing verified against a view that is not a commit");
+  assert.match(r.stderr, /no verdict could stand for it/);
+  assert.deepEqual(lines(fx, "sparked").map((l) => l.split(" ").slice(0, 2).join(" ")), ["free f"], "the free event is still taken; no staked one signs");
 });
 
 // The operator's read-only dry pass over prod's real clone (tools/keep-dry-pass.mjs): the old view's verdict against the

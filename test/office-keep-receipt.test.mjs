@@ -81,13 +81,26 @@ const TOWN_TOOLS = {
   "tools/stamp-pubkey.pem": "a stub public key\n",
   // POS-994: the tick's verify passes --registry, which the office's runner hands to the pinned
   // registry-source (in stamp-verify's closure, as in the town's)
-  "tools/registry-source.mjs": `export async function registryFromArgv() { return { registry: null }; }\n`,
+  // (POS-1166: it records the registry file each verify was handed through the loader, so a test can prove the carriage)
+  "tools/registry-source.mjs": `import { appendFileSync } from "node:fs";
+export async function registryFromArgv(argv) {
+  const i = argv.indexOf("--registry");
+  if (process.env.STUB_CALLS) appendFileSync(process.env.STUB_CALLS + ".registry", (i === -1 ? "none" : argv[i + 1]) + "\\n");
+  return { registry: null };
+}
+`,
   "tools/stamp-verify.mjs": `${PRELUDE}
 import { readFileSync } from "node:fs";
 import "./registry-source.mjs";
 trail("verify");
 // POS-1166: the deliberately slow full verifier (STUB_VERIFY_MS); STUB_VERIFY_MARK says it has begun
 if (process.env.STUB_VERIFY_MS) { appendFileSync(process.env.STUB_VERIFY_MARK, "x"); await new Promise((r) => setTimeout(r, Number(process.env.STUB_VERIFY_MS))); }
+// POS-1166 FIX: a verify that never finishes (an OOM kill), only for the repo whose path holds the given text. "parent:" kills
+// the owed tool above this verifier as well (the dry pass's own child), "self:" only this one (the owed tool then answers a bare 1)
+if (process.env.STUB_VERIFY_KILL) {
+  const [who, where] = [process.env.STUB_VERIFY_KILL.split(":")[0], process.env.STUB_VERIFY_KILL.slice(process.env.STUB_VERIFY_KILL.indexOf(":") + 1)];
+  if (process.cwd().includes(where)) { if (who === "parent") process.kill(process.ppid, "SIGKILL"); process.kill(process.pid, "SIGKILL"); }
+}
 const lines = readFileSync(${JSON.stringify(LEDGER)}, "utf8").split("\\n");
 const bad = lines.findIndex((l) => l.includes("RED"));
 if (bad !== -1) { console.log("stamp-ledger verification FAILED: line " + (bad + 1)); process.exit(1); }
@@ -593,6 +606,8 @@ test("mint · the verify after the write is red: verify-red, nothing landed, and
   assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
   assert.equal(status(fx), "");
   assert.doesNotMatch(r.stderr, /mint catch-up ROLLED BACK/, "nothing to roll back: the red bytes were only in the plan's snapshot");
+  // the sparks keep the ARRIVAL's green verdict: the arrival commit was verified whole, and the rejected bytes never landed on it
+  assert.deepEqual(verdicts(fx), [head.trim()]);
 });
 
 test("mint · the landing's roll-back itself fails: rollback refused rollback-failed, and the tick still finishes", { skip }, () => {
@@ -982,6 +997,11 @@ test("POS-1166 · a slow full verifier runs while a resident's lock user proceed
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(steps(receipt(fx)), GREEN, "both verifies ran in full, and the tick landed as any green tick");
   assert.equal(calls(fx).filter((c) => c === "verify").length, 2, "the arrival verify and the strict verify after the write, both off the lock");
+  // the store's registry, carried: both verifies, run from the plan's snapshot through the office's pinned loader, were handed
+  // the one registry file the arrival wrote under the lock
+  const registries = readFileSync(join(fx.root, "calls.txt.registry"), "utf8").trim().split("\n");
+  assert.equal(registries.length, 2, registries.join("\n"));
+  for (const r of registries) assert.match(r, new RegExp(`^${fx.tmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/postmark-tick\\.[^/]+/registry\\.json$`));
   const h = holds(r.stderr);
   t.diagnostic(`competitor waited ${r.competitor.waited} ms; town lock held ${h.arrival} ms (arrival), ${h.landing} ms (landing); each verify ${SLOW_MS} ms`);
   assert.ok(h.arrival < SLOW_MS && h.landing < SLOW_MS, `no hold spans a verify: ${JSON.stringify(h)}`);
@@ -1056,10 +1076,10 @@ test("POS-1166 · a clone holding changes nobody committed at arrival: mint refu
 // snapshot's, what the snapshot cannot see, and its cost; the clone itself is never written.
 test("POS-1166 · the dry pass: the same verdict on a clean clone; an untracked room is counted as unseen; a tracked change nobody committed is named, and a verdict it alone made differs", { skip }, () => {
   const fx = fixture();
-  // the fixture office's own pins, as the tick's env has them (no TOWN_PINS_DIR)
-  const { TOWN_PINS_DIR: _harness, ...base } = process.env;
-  const dry = () => spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs"), "--town", fx.town, "--json"],
-    { encoding: "utf8", env: { ...base, ...GIT_ENV, TMPDIR: fx.tmp, STUB_CALLS: join(fx.root, "calls.txt") } });
+  // the tick's own env (envFor): the fixture office's pins, and none of the suite's (CI loads its pins helper into every
+  // child through NODE_OPTIONS, which would point the loader at the suite's town instead of this one)
+  const dry = (extra = {}) => spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs"), "--town", fx.town, "--json"],
+    { encoding: "utf8", env: envFor(fx, { TMPDIR: fx.tmp, ...extra }) });
   const head = fx.g("-C", fx.town, "rev-parse", "HEAD").trim();
   const clean = dry();
   assert.equal(clean.status, 0, clean.stdout + clean.stderr);
@@ -1068,6 +1088,24 @@ test("POS-1166 · the dry pass: the same verdict on a clean clone; an untracked 
   assert.equal(c.plan, "runs");
   assert.deepEqual([c.same_verdict, c.same_output, c.old_view.rc, c.snapshot_view.rc, c.unseen_by_snapshot, c.moved], [true, true, 0, 0, 0, false], clean.stdout);
   assert.ok(c.snapshot_ms >= 0 && c.checkout_kib > 0);
+
+  // A VERIFY THAT DID NOT FINISH IS NO VERDICT (the FIX of b649): two killed verifies were "SAME VERDICT", exit 0; one killed
+  // against a finished one was "DIFFERENT VERDICT". Each is exit 2 now, naming what each side did.
+  const both = dry({ STUB_VERIFY_KILL: "parent:/" });
+  assert.equal(both.status, 2, both.stdout + both.stderr);
+  const b = JSON.parse(both.stdout);
+  assert.deepEqual([b.same_verdict, b.old_view.rc, b.old_view.signal, b.snapshot_view.rc, b.snapshot_view.signal], [null, null, "SIGKILL", null, "SIGKILL"], both.stdout);
+  assert.match(b.error, /^no verdict to compare: the working tree's the verify was killed by SIGKILL; the snapshot's the verify was killed by SIGKILL$/);
+  const one = dry({ STUB_VERIFY_KILL: "parent:pos1166-dry-" }); // the snapshot's verify alone never finishes
+  assert.equal(one.status, 2, one.stdout + one.stderr);
+  const o = JSON.parse(one.stdout);
+  assert.deepEqual([o.same_verdict, o.old_view.rc, o.old_view.incomplete, o.snapshot_view.signal], [null, 0, undefined, "SIGKILL"], one.stdout);
+  assert.match(o.error, /^no verdict to compare: the snapshot's the verify was killed by SIGKILL$/);
+  // the owed tool answers a bare 1 when its own verifier child is killed: no FAILED words, so not a red verdict either
+  const bare = JSON.parse(dry({ STUB_VERIFY_KILL: "self:/" }).stdout);
+  assert.deepEqual([bare.exit, bare.same_verdict, bare.old_view.rc, bare.snapshot_view.rc], [2, null, 1, 1], JSON.stringify(bare));
+  assert.match(bare.snapshot_view.incomplete, /exit 1 without the verifier's FAILED words/);
+  assert.deepEqual(tmpLeft(fx), [], "each pass's snapshot is gone, finished or not");
 
   write(fx.town, { "WHITE_PAGES/a-room/letter.md": "a room nobody committed\n" });
   const room = JSON.parse(dry().stdout);
@@ -1082,7 +1120,16 @@ test("POS-1166 · the dry pass: the same verdict on a clean clone; an untracked 
   assert.equal(status(fx), before, "read-only: the clone is exactly as it was");
   assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD").trim(), head);
   assert.deepEqual(tmpLeft(fx), [], "the snapshot is the pass's own, and gone");
-  assert.equal(spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs")], { encoding: "utf8" }).status, 2, "usage");
+  assert.equal(spawnSync(process.execPath, [join(fx.office, "tools", "keep-dry-pass.mjs")], { encoding: "utf8", env: envFor(fx) }).status, 2, "usage");
+
+  // a pin stop on both sides (the town's verifier is not the office's pinned copy) is no verdict either, never "the same"
+  const pin = fixture();
+  unreviewed(pin, "tools/stamp-verify.mjs");
+  const stop = spawnSync(process.execPath, [join(pin.office, "tools", "keep-dry-pass.mjs"), "--town", pin.town, "--json"], { encoding: "utf8", env: envFor(pin, { TMPDIR: pin.tmp }) });
+  assert.equal(stop.status, 2, stop.stdout + stop.stderr);
+  const p = JSON.parse(stop.stdout);
+  assert.deepEqual([p.same_verdict, p.old_view.rc, p.snapshot_view.rc], [null, 3, 3]);
+  assert.match(p.error, /a pin stop/);
 });
 
 // ── THE WORLD STEP: A RECEIPT, AND THE ONLY CHILD WITH A STORE PASSWORD (review-593 a, c) ──

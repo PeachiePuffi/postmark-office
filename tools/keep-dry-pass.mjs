@@ -17,11 +17,20 @@
 //   · the same office's stamp-verify-owed over the working tree (the old view) and over the snapshot (the new), each timed;
 //     same exit and same output is the parity.
 //
+// A VERDICT IS ONLY A VERIFY THAT FINISHED (POS-1166 FIX, Rivet's lead read of b649). A verify counts as a verdict only when
+// its child exited by itself (no signal, no spawn or buffer error) with 0 and the verifier's green words, or with 1 and its
+// FAILED words. Anything else did not finish, and two that did not finish are not a parity:
+//   · a signal (an OOM kill), a spawn failure, an output past the buffer;
+//   · a pin stop (3) or an office that could not prepare the check (2);
+//   · a bare 1 without the FAILED words (stamp-verify-owed answers 1 when ITS verifier child was killed).
+// Either side not finishing is exit 2, naming what each side did. Only two finished verdicts are compared, by their numbers.
+//
 // READ-ONLY on the clone: every git read runs with GIT_OPTIONAL_LOCKS=0 (a status never refreshes the index), the snapshot
 // is the pass's own temporary directory and is removed at the end, and no lock, key, store or network is touched. It holds
 // no lock, so a clone that moves during the pass is said, and the pass is to be run again (exit 3).
 //
-// Exit: 0 the verdicts agree · 1 they differ · 2 the pass could not run (usage, no clone, snapshot failed) · 3 the clone moved.
+// Exit: 0 the verdicts agree · 1 they differ · 2 the pass could not run (usage, no clone, snapshot failed, a verify that did
+// not finish) · 3 both finished, but the clone moved.
 
 import { mkdtempSync, rmSync, existsSync, readdirSync, lstatSync, realpathSync } from "node:fs";
 import { spawnSync, execFileSync } from "node:child_process";
@@ -54,11 +63,29 @@ export function viewOf(town) {
   return { head, tracked, unlanded, unseen };
 }
 
+// the verifier's own words for each verdict (src/stamp-verify-pinned.mjs § main; tools/stamp-verify-owed.mjs's owed green)
+const GREEN_WORDS = /stamp-ledger verifies|\[stamp-verify-owed\] behind the mail and nothing else/;
+const RED_WORDS = /stamp-ledger verification FAILED/;
+
+/** One verify, run to its end or not: its exit, signal and error kept, and why it is not a verdict when it is not one. */
 function verify(repo, registry) {
   const t0 = process.hrtime.bigint();
   const r = spawnSync(process.execPath, [OWED_TOOL, "--repo", repo, ...(registry ? ["--registry", registry] : [])],
     { cwd: repo, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  return { rc: r.status, ms: ms(t0), out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  return { rc: r.status, signal: r.signal ?? null, error: r.error ? String(r.error.code ?? r.error.message) : null, ms: ms(t0), out, incomplete: unfinished(r, out) };
+}
+
+/** Why a verify is not a verdict, or null when it is one. */
+function unfinished(r, out) {
+  if (r.error) return `the verify did not run to its end: ${r.error.code ?? r.error.message}`;
+  if (r.signal) return `the verify was killed by ${r.signal}`;
+  if (!Number.isInteger(r.status)) return "the verify left no exit status";
+  if (r.status === 0) return GREEN_WORDS.test(out) ? null : "exit 0 without the verifier's green words";
+  if (r.status === 1) return RED_WORDS.test(out) ? null : "exit 1 without the verifier's FAILED words (its own verifier did not finish)";
+  if (r.status === 3) return "exit 3: a pin stop (the town's verifier is not the office's pinned copy), not a verdict";
+  if (r.status === 2) return "exit 2: the office could not prepare the check, not a verdict";
+  return `exit ${r.status}: not a verdict`;
 }
 
 /** The whole pass. Returns the report; the caller prints it and exits with `report.exit`. */
@@ -80,22 +107,26 @@ export function dryPass({ town, registry = null }) {
     const now = verify(snap, registry);
     const after = viewOf(town);
     const moved = after.head !== before.head || after.tracked.join("\n") !== before.tracked.join("\n");
-    const sameVerdict = old.rc === now.rc;
+    const finished = !old.incomplete && !now.incomplete;
+    // only two finished verdicts are compared, by their numbers; otherwise there is no verdict to call the same or different
+    const sameVerdict = finished ? old.rc === now.rc : null;
     // the outputs name the repo they read; the parity is of everything else
     const sameOutput = old.out.replaceAll(town, "<town>") === now.out.replaceAll(snap, "<town>");
+    const side = (v) => ({ rc: v.rc, ms: v.ms, ...(v.signal ? { signal: v.signal } : {}), ...(v.error ? { error: v.error } : {}), ...(v.incomplete ? { incomplete: v.incomplete } : {}) });
     return {
-      exit: moved ? 3 : sameVerdict ? 0 : 1,
+      exit: !finished ? 2 : moved ? 3 : sameVerdict ? 0 : 1,
+      ...(finished ? {} : { error: `no verdict to compare: ${[old.incomplete && `the working tree's ${old.incomplete}`, now.incomplete && `the snapshot's ${now.incomplete}`].filter(Boolean).join("; ")}` }),
       head: before.head,
       plan: before.unlanded ? "refused prereq:unlanded" : before.tracked.length ? "refused prereq:clean_clone" : "runs",
       tracked_changes: before.tracked.length, tracked_paths: before.tracked.slice(0, 20),
       unlanded: before.unlanded,
       unseen_by_snapshot: before.unseen.length, unseen_paths: before.unseen.slice(0, 20),
       snapshot_ms: snapshotMs, checkout_kib: snapshotKiB,
-      old_view: { rc: old.rc, ms: old.ms }, snapshot_view: { rc: now.rc, ms: now.ms },
+      old_view: side(old), snapshot_view: side(now),
       same_verdict: sameVerdict, same_output: sameOutput,
       moved,
-      // the verifier's own words whenever they matter: a verdict not green, or two that differ
-      ...(sameOutput && old.rc === 0 && now.rc === 0 ? {} : { old_output: old.out.slice(-2000), snapshot_output: now.out.slice(-2000) }),
+      // the verifier's own words whenever they matter: anything not two finished greens, or two outputs that differ
+      ...(sameOutput && finished && old.rc === 0 && now.rc === 0 ? {} : { old_output: old.out.slice(-2000), snapshot_output: now.out.slice(-2000) }),
     };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -112,13 +143,15 @@ if (isMain) {
     process.exit(2);
   }
   const r = dryPass({ town: resolve(town), registry: arg("--registry") });
-  if (a.includes("--json") || r.error) console.log(JSON.stringify(r, null, 2));
+  if (a.includes("--json") || r.head == null) console.log(JSON.stringify(r, null, 2));
   else {
     console.log(`head ${r.head} · the plan ${r.plan} · ${r.tracked_changes} tracked change(s) nobody committed · unlanded record: ${r.unlanded ? "yes" : "no"}`);
     console.log(`unseen by the snapshot (untracked or ignored under ${READS.join(", ")}): ${r.unseen_by_snapshot}${r.unseen_paths.length ? ` — ${r.unseen_paths.join(", ")}` : ""}`);
     console.log(`snapshot: ${r.snapshot_ms} ms; its checkout ${r.checkout_kib} KiB (without .git)`);
-    console.log(`verify, the working tree (before POS-1166): exit ${r.old_view.rc}, ${r.old_view.ms} ms · the snapshot (POS-1166, off the lock): exit ${r.snapshot_view.rc}, ${r.snapshot_view.ms} ms`);
-    console.log(r.moved ? "MOVED — the clone changed during the pass; run it again" : r.same_verdict ? `SAME VERDICT${r.same_output ? ", same output" : ", output differs (below)"}` : "DIFFERENT VERDICT (below)");
+    const said = (v) => `exit ${v.rc}${v.signal ? ` (${v.signal})` : ""}${v.error ? ` (${v.error})` : ""}, ${v.ms} ms`;
+    console.log(`verify, the working tree (before POS-1166): ${said(r.old_view)} · the snapshot (POS-1166, off the lock): ${said(r.snapshot_view)}`);
+    console.log(r.exit === 2 ? `NO VERDICT — ${r.error}` : r.moved ? "MOVED — the clone changed during the pass; run it again"
+      : r.same_verdict ? `SAME VERDICT${r.same_output ? ", same output" : ", output differs (below)"}` : "DIFFERENT VERDICT (below)");
     if (r.old_output != null) console.log(`--- the working tree ---\n${r.old_output}\n--- the snapshot ---\n${r.snapshot_output}`);
   }
   process.exit(r.exit);

@@ -49,7 +49,7 @@ function which(name) {
   }
   return null;
 }
-const REAL = ["git", "mktemp", "date", "cp", "cmp", "rm", "grep", "cat", "tail", "cut", "sleep"];
+const REAL = ["git", "mktemp", "date", "cp", "cmp", "rm", "grep", "cat", "tail", "cut", "sleep", "chmod"];
 const SH = which("dash") ?? which("sh");
 const missing = REAL.filter((n) => !which(n));
 const skip = process.platform === "win32" ? "the PATH-only seam needs symlinks and a POSIX shell (CI runs it)"
@@ -158,15 +158,30 @@ if (process.env.STUB_SPARKS_RC) process.exit(Number(process.env.STUB_SPARKS_RC))
   // The Hearth joins (STAR-237), right after the sparks and before the snapshot: its own exit, as the shell maps it (0 ok, 4 ok and owed, else refused)
   "deploy/hearth-joins.mjs": plain("hearth_joins", `
 if (process.env.STUB_HEARTH_RC) process.exit(Number(process.env.STUB_HEARTH_RC));`),
-  // STAMP_LINES=store: the store's mint pass appends and commits its own lines
+  // STAMP_LINES=store (POS-1166): the store's mint PLANS on the tick's snapshot (--prepare: appends its lines there and writes the
+  // plan; STUB_FAIL=mint-run refuses it) and LANDS under the lock (--land: commits and pushes what the shell put in the shared
+  // clone; STUB_HANG=land hangs it, STUB_STORE_MOVED=1 answers 4, the chain's head moved, nothing landed)
   "world2/tools/stamp-mint-run.mjs": plain("mint-run", `
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-const clone = process.argv[process.argv.indexOf("--clone") + 1];
-if (process.env.STUB_APPEND && !(process.env.STUB_FAIL || "").split(",").includes("mint-run")) {
-  for (const r of process.env.STUB_APPEND.split("|")) appendFileSync(join(clone, ${JSON.stringify(LEDGER)}), r + "\\n");
+const a = process.argv;
+const clone = a[a.indexOf("--clone") + 1];
+if (a.includes("--prepare")) {
+  const rows = process.env.STUB_APPEND ? process.env.STUB_APPEND.split("|") : [];
+  if (!(process.env.STUB_FAIL || "").split(",").includes("mint-run")) {
+    for (const r of rows) appendFileSync(join(clone, ${JSON.stringify(LEDGER)}), r + "\\n");
+    writeFileSync(a[a.indexOf("--prepare") + 1], JSON.stringify({ appended: rows.length }) + "\\n");
+  }
+}
+if (a.includes("--land")) {
+  trail("land");
+  await outcome("land");
+  if (process.env.STUB_STORE_MOVED) { console.error("FATAL: the stamp chain's head moved since the plan was decided"); process.exit(4); }
   execFileSync("git", ["-C", clone, "commit", "-qam", "mint: store pass"]);
-  execFileSync("git", ["-C", clone, "push", "-q"]);
+  // a push that loses its race is the pen's: the commit is unmade, the store rolls back, and the plan is overtaken (exit 4)
+  try { execFileSync("git", ["-C", clone, "push", "-q"], { stdio: "ignore" }); }
+  catch { execFileSync("git", ["-C", clone, "reset", "-q", "--keep", "HEAD~1"]); console.error("FATAL: the plan's push lost a race"); process.exit(4); }
 }`),
   "world2/tools/stamp-lines.mjs": plain("sync"),
   // The run prints its four soft steps' lines, as the real tool does (POS-612,
@@ -254,7 +269,9 @@ function fixture(ledger = ["row 1", "row 2"], { realFlock = false } = {}) {
   g("-C", fx.town, "config", "user.name", "pen");
   // the box's refusals, on demand: the origin refuses a push, the clone a commit
   write(fx.origin, { "hooks/pre-receive": `#!/bin/sh\n[ -z "$STUB_REJECT_PUSH" ]\n` }, 0o755);
-  write(fx.town, { ".git/hooks/pre-commit": `#!/bin/sh\n[ -z "$STUB_REJECT_COMMIT" ]\n` }, 0o755);
+  // STUB_FREEZE_LEDGER (POS-1166): the landing's commit is refused AND the ledger's directory is left unwritable, so the
+  // landing's roll-back cannot put the arrival bytes back (the roll-back failure, which only the landing can have now)
+  write(fx.town, { ".git/hooks/pre-commit": `#!/bin/sh\nif [ -n "$STUB_FREEZE_LEDGER" ]; then chmod a-w WHITE_PAGES; exit 1; fi\n[ -z "$STUB_REJECT_COMMIT" ]\n` }, 0o755);
   write(fx.office, OFFICE_FILES);
   // POS-904: the projected script's credential file (the seam moves /etc/postmark-bsky.env here): fixture values only
   writeFileSync(join(root, "postmark-bsky.env"), "BSKY_IDENTIFIER=fixture.test\nBSKY_APP_PASSWORD=not-a-password\n");
@@ -459,13 +476,13 @@ test("mint · a ledger that arrives red: mint refused ledger-red (exit 0 is not 
   assert.ok(published(fx));
 });
 
-test("mint · the pass cannot make its arrival copy (HOLD): mint refused prep-failed, nothing written, the tick goes on", { skip }, () => {
+test("mint · the plan cannot make its snapshot of the arrival commit: mint refused prep-failed, nothing written, the tick goes on", { skip }, () => {
   const fx = fixture();
-  // mktemp refuses ONLY the mint pass's HOLD template; every other call is the real one
-  unlinkSync(join(fx.bin, "mktemp"));
-  write(fx.bin, { mktemp: `#!/bin/sh\ncase "$*" in *postmark-tick-hold*) [ -n "$STUB_HOLD_FAIL" ] && exit 1;; esac\nexec ${which("mktemp")} "$@"\n` }, 0o755);
+  // git refuses ONLY the plan's snapshot clone (POS-1166: SNAP/work); every other call is the real one
+  unlinkSync(join(fx.bin, "git"));
+  write(fx.bin, { git: `#!/bin/sh\nif [ "$1" = clone ] && [ -n "$STUB_SNAPSHOT_FAIL" ]; then for a in "$@"; do last="$a"; done; case "$last" in */work) exit 1;; esac; fi\nexec ${which("git")} "$@"\n` }, 0o755);
   const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
-  const r = run(fx, { ...OWED, STUB_HOLD_FAIL: "1" });
+  const r = run(fx, { ...OWED, STUB_SNAPSHOT_FAIL: "1" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(steps(receipt(fx)), {
     ...GREEN, mint: "refused:prep-failed", welcome: "notrun", invite: "notrun", bugstage: "notrun", ballots: "notrun",
@@ -477,15 +494,17 @@ test("mint · the pass cannot make its arrival copy (HOLD): mint refused prep-fa
   assert.ok(published(fx));
 });
 
-test("mint · the mint itself fails: mint-failed, the roll-back runs, nothing after it in the pass", { skip }, () => {
+test("mint · the mint itself fails: mint-failed, nothing after it in the pass, and the shared clone never held its row (POS-1166)", { skip }, () => {
   const fx = fixture();
+  const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
   const r = run(fx, { ...OWED, STUB_FAIL: "mint" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(steps(receipt(fx)), {
     ...GREEN, mint: "refused:mint-failed", welcome: "notrun", invite: "notrun", bugstage: "notrun", ballots: "notrun",
-    verify: "notrun", commit: "notrun", push: "notrun", sync: "notrun", rollback: "ok:rolled-back",
+    verify: "notrun", commit: "notrun", push: "notrun", sync: "notrun", rollback: "ok:not-needed",
   });
-  assert.equal(status(fx), "", "the appended row was put back");
+  assert.equal(status(fx), "", "the appended row was only ever in the plan's snapshot");
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
   assert.ok(published(fx));
 });
 
@@ -554,31 +573,34 @@ test("mint · POS-994: the office's pins carry no public key: the arrival check 
   assert.equal(calls(fx).includes("verify"), false, "the town's verifier never ran");
 });
 
-test("mint · the verify after the write is red: verify-red, rolled back, nothing committed", { skip }, () => {
+test("mint · the verify after the write is red: verify-red, nothing landed, and the shared clone never held it (POS-1166)", { skip }, () => {
   const fx = fixture();
   const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
   const r = run(fx, { ...OWED, STUB_WELCOME: "a welcome the verify refuses: RED" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(steps(receipt(fx)), {
-    ...GREEN, verify: "refused:verify-red", commit: "notrun", push: "notrun", sync: "notrun", rollback: "ok:rolled-back",
+    ...GREEN, verify: "refused:verify-red", commit: "notrun", push: "notrun", sync: "notrun", rollback: "ok:not-needed",
   });
   assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
   assert.equal(status(fx), "");
-  assert.match(r.stderr, /mint catch-up ROLLED BACK/);
+  assert.doesNotMatch(r.stderr, /mint catch-up ROLLED BACK/, "nothing to roll back: the red bytes were only in the plan's snapshot");
 });
 
-test("mint · the roll-back itself fails: rollback refused rollback-failed, and the tick still finishes", { skip }, () => {
+test("mint · the landing's roll-back itself fails: rollback refused rollback-failed, and the tick still finishes", { skip }, () => {
   const fx = fixture();
-  const r = run(fx, { ...OWED, STUB_WELCOME: "RED", STUB_LOCK_INDEX: "1" });
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(steps(receipt(fx)), {
-    ...GREEN, verify: "refused:verify-red", commit: "notrun", push: "notrun", sync: "notrun", rollback: "refused:rollback-failed",
-  });
-  assert.match(r.stderr, /ROLL-BACK FAILED/);
-  assert.ok(published(fx));
+  try {
+    const r = run(fx, { ...OWED, STUB_FREEZE_LEDGER: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(steps(receipt(fx)), {
+      ...GREEN, commit: "refused:commit-failed", push: "notrun", sync: "notrun", rollback: "refused:rollback-failed",
+      sparks: "skip:prereq:clean_ledger", // the ledger was left holding lines nobody committed: no completion signs onto it
+    });
+    assert.match(r.stderr, /ROLL-BACK FAILED/);
+    assert.ok(published(fx));
+  } finally { execFileSync(which("chmod"), ["-R", "u+w", join(fx.town, "WHITE_PAGES")]); }
 });
 
-test("mint · the commit is refused: commit-failed, rolled back, push and sync notrun", { skip }, () => {
+test("mint · the commit is refused: commit-failed, the landing rolled back, push and sync notrun", { skip }, () => {
   const fx = fixture();
   const r = run(fx, { ...OWED, STUB_REJECT_COMMIT: "1" });
   assert.equal(r.status, 0, r.stderr);
@@ -768,14 +790,16 @@ test("POS-1030 · another writer's commit on top of the unlanded one is never ta
   assert.match(r2.stderr, /could not be settled \(moved\): it is KEPT/);
 });
 
-test("POS-1030 · STAMP_LINES=store: only the shell's commit is unmade; the runner's landed mint and its rows stand", { skip }, () => {
+test("POS-1030 · STAMP_LINES=store: a landing that loses its push race lands nothing; its commit is unmade and the clone is back where it arrived (POS-1166)", { skip }, () => {
   const fx = fixture();
+  const arrived = fx.g("-C", fx.town, "rev-parse", "HEAD").trim();
   const r = run(fx, { STAMP_LINES: "store", STUB_APPEND: "store row 3", STUB_WELCOME: "welcome row 4", STUB_OTHER_WRITER: "the bug catcher's line" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(divergence(fx), { ahead: 0, behind: 1 });
-  assert.deepEqual(steps(receipts(fx)[0]), { ...GREEN, push: "refused:push-failed", sync: "notrun", rollback: "ok:unmade" });
-  assert.equal(fx.g("-C", fx.town, "log", "-1", "--format=%s").trim(), "mint: store pass", "the clone stands at the runner's commit, the earlier owned stage");
-  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "store row 3", "the bug catcher's line after:store row 3"], "the runner's row landed and stays; the welcome row re-derives next tick");
+  assert.deepEqual(steps(receipts(fx)[0]), { ...GREEN, commit: "refused:moved", push: "notrun", sync: "notrun", rollback: "ok:rolled-back" });
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD").trim(), arrived, "unmade: the clone stands where it arrived");
+  assert.equal(status(fx), "", "and clean");
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "the bug catcher's line after:row 2"], "the other writer's line stands, and nothing of the tick's: its rows re-derive next tick");
   assert.equal(calls(fx).includes("sync"), false, "the store is not told of lines main does not hold");
 });
 
@@ -840,16 +864,30 @@ test("TERM while a step runs: one receipt, exit 143, signal TERM, the step and e
   assert.deepEqual(tmpLeft(fx), [], "SNAP removed after the receipt");
 });
 
-test("TERM while the mint pass is armed: the roll-back is never reported as not needed", { skip }, async () => {
+test("TERM while the landing is armed: the roll-back is never reported as not needed, and the clone is put back", { skip }, async () => {
   const fx = fixture();
-  const r = await runStopped(fx, { ...OWED, STUB_HANG: "welcome", STUB_WELCOME: "welcome row 4" });
+  const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
+  const r = await runStopped(fx, { STAMP_LINES: "store", STUB_APPEND: "store row 3", STUB_HANG: "land", STUB_WELCOME: "welcome row 4" });
   assert.equal(r.code, 143, r.stderr);
   const s = steps(receipt(fx));
   assert.equal(s.mint, "ok");
   assert.ok(["ok:rolled-back", "notrun"].includes(s.rollback), `rollback reads ${s.rollback}`);
-  // the subshell's own trap puts the clone back (POS-295), whatever the receipt caught of it
+  // the landing's own trap puts the clone back (POS-295), whatever the receipt caught of it
   for (let i = 0; i < 100 && status(fx) !== ""; i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(status(fx), "");
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
+});
+
+test("POS-1166 · TERM during the plan (off the lock) leaves the shared clone exactly as it arrived: nothing armed, nothing to put back", { skip }, async () => {
+  const fx = fixture();
+  const head = fx.g("-C", fx.town, "rev-parse", "HEAD");
+  const r = await runStopped(fx, { ...OWED, STUB_HANG: "welcome", STUB_WELCOME: "welcome row 4" });
+  assert.equal(r.code, 143, r.stderr);
+  const s = steps(receipt(fx));
+  assert.equal(s.mint, "ok");
+  assert.equal(s.rollback, "ok:not-needed", "the plan never writes the shared clone");
+  assert.equal(status(fx), "");
+  assert.equal(fx.g("-C", fx.town, "rev-parse", "HEAD"), head);
 });
 
 test("receipt failures are loud and change nothing: the receipt lock not free, its directory missing, the log unwritable", { skip }, () => {

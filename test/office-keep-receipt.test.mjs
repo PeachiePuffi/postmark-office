@@ -1006,20 +1006,25 @@ function holds(stderr) {
   const at = (n) => Number(stderr.match(new RegExp(`town lock held (\\d+) ms \\(${n}\\)`))?.[1] ?? NaN);
   return { arrival: at("arrival"), landing: at("landing") };
 }
+/** Every hold line the tick printed, raw, for an assertion's evidence (POS-1166): a missing line, a `?` (unmeasured) and a negative figure read differently here. */
+const holdLines = (stderr) => String(stderr).split("\n").filter((l) => /town lock held/.test(l)).join("\n") || "(no hold line was captured)";
 /** Start the tick with the slow verifier, wait for the verifier to begin, then run `script` under `flock -w 1` on the town lock. */
 async function whileVerifying(fx, extra, script) {
   const child = spawn(SH, [projected(fx)], { cwd: fx.office, env: envFor(fx, { STUB_VERIFY_MS: String(SLOW_MS), ...extra }), stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   let finished = false;
   child.stderr.on("data", (d) => { stderr += d; });
-  const done = new Promise((ok) => child.on("exit", (code) => { finished = true; ok(code); }));
+  // `close`, not `exit`: the child's stderr pipe can still hold lines when it has exited, and the hold lines the assertions read are on it
+  const done = new Promise((ok) => child.on("close", (code) => { finished = true; ok(code); }));
   for (let i = 0; i < 1500 && !existsSync(join(fx.root, "verifying")); i++) await new Promise((r) => setTimeout(r, 20));
   assert.ok(existsSync(join(fx.root, "verifying")), "the tick's verifier never began");
-  const began = Date.now();
+  // elapsed time here is monotonic (performance.now), never the calendar: a stepped wall clock must not move a waited or during-verify figure
+  const began = performance.now();
   const c = spawnSync(which("flock"), ["-w", "1", join(fx.root, "town.lock"), SH, "-c", script], {
     env: { ...process.env, ...GIT_ENV, TOWN: fx.town }, encoding: "utf8",
   });
-  const competitor = { status: c.status, stderr: c.stderr, waited: Date.now() - began, duringVerify: !finished && Date.now() - began < SLOW_MS };
+  const waited = Math.round(performance.now() - began);
+  const competitor = { status: c.status, stderr: c.stderr, waited, duringVerify: !finished && waited < SLOW_MS };
   return { code: await done, stderr, competitor };
 }
 // A resident-style write: a letter committed to the shared clone and pushed, under the town lock.
@@ -1040,10 +1045,80 @@ test("POS-1166 · a slow full verifier runs while a resident's lock user proceed
   for (const r of registries) assert.match(r, new RegExp(`^${fx.tmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/postmark-tick\\.[^/]+/registry\\.json$`));
   const h = holds(r.stderr);
   t.diagnostic(`competitor waited ${r.competitor.waited} ms; town lock held ${h.arrival} ms (arrival), ${h.landing} ms (landing); each verify ${SLOW_MS} ms`);
-  assert.ok(h.arrival < SLOW_MS && h.landing < SLOW_MS, `no hold spans a verify: ${JSON.stringify(h)}`);
+  assert.ok(Number.isFinite(h.arrival) && Number.isFinite(h.landing), `both holds were measured and printed:\n${holdLines(r.stderr)}`);
+  assert.ok(h.arrival < SLOW_MS && h.landing < SLOW_MS, `no hold spans a verify: ${JSON.stringify(h)}\n${holdLines(r.stderr)}`);
   assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "mint row 3", "welcome row 4"]);
   assert.deepEqual(verdicts(fx), [fx.g("-C", fx.town, "rev-parse", "HEAD").trim()], "the sparks are told the landed head, which the plan verified whole");
   assert.equal(status(fx), "");
+});
+
+// ── POS-1166, the hold-duration instrument ───────────────────────────────────────────────────────────────────────────────
+// The repeated own-test reds were a hold line the test could not parse (a negative figure, or no line). The instrument is the
+// kernel's monotonic uptime now, so a wall clock stepping BACKWARDS cannot corrupt a hold, and a hold that cannot be measured says
+// `?`, which is never zero and never a refusal. Invented fixtures; no real clock is changed and nothing is run on a box.
+
+/** A `date` that runs backwards: each millisecond read is 5 s EARLIER than the last (an NTP step per call), the calendar forms real. */
+function steppedBackDate(fx) {
+  unlinkSync(join(fx.bin, "date"));
+  write(fx.bin, { date: `#!/bin/sh\ncase "$*" in\n*%s%3N*) n=$(cat "${join(fx.root, "date.counter")}" 2>/dev/null || echo 2000000000000); echo $((n - 5000)) > "${join(fx.root, "date.counter")}"; echo "$n" ;;\n*) exec ${which("date")} "$@" ;;\nesac\n` }, 0o755);
+}
+
+test("POS-1166 · a wall clock stepping BACKWARDS cannot corrupt a hold: every hold line is a plausible non-negative figure, and the tick is otherwise unchanged", { skip }, () => {
+  const fx = fixture(["row 1", "row 2"]);
+  steppedBackDate(fx);
+  const r = run(fx, { ...OWED, STUB_WELCOME: "welcome row 4" });
+  assert.equal(r.status, 0, r.stderr);
+  const lines = holdLines(r.stderr).split("\n");
+  assert.ok(lines.length >= 2, `an arrival hold and a landing hold were printed:\n${holdLines(r.stderr)}`);
+  for (const l of lines) {
+    const m = /town lock held (\d+) ms \(([^)]+)\)$/.exec(l);
+    assert.ok(m, `a hold line the journal's reader can parse, with no negative figure and no ?: ${l}\n${holdLines(r.stderr)}`);
+    assert.ok(Number(m[1]) < 120_000, `a plausible hold, not the clock's step: ${l}`);
+  }
+  assert.equal(existsSync(join(fx.root, "date.counter")), false, "the hold no longer reads the calendar at all");
+  assert.deepEqual(steps(receipts(fx)[0]), GREEN, "the receipt and every ledger step are as on any green tick");
+  assert.deepEqual(ORIGIN_LEDGER(fx), ["row 1", "row 2", "mint row 3", "welcome row 4"]);
+
+  // THE CONTROL: the same stepped clock under the script as it stood before this change (main 13b167bc, `date` for holds) prints a
+  // negative figure, the line the old test could not parse. Skipped only where that commit is not in this checkout.
+  const BEFORE = "13b167bc36c761d31ac82ca2b44e5e9f7d039888";
+  let old = null;
+  try { old = execFileSync(which("git"), ["-C", OFFICE, "show", `${BEFORE}:deploy/office-keep.sh`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { /* shallow checkout */ }
+  if (old) {
+    const fy = fixture(["row 1", "row 2"]);
+    steppedBackDate(fy);
+    const prev = process.env.KEEP_BASELINE_REF;
+    process.env.KEEP_BASELINE_REF = BEFORE;
+    let ro;
+    try { ro = run(fy, { ...OWED, STUB_WELCOME: "welcome row 4" }); } finally { if (prev === undefined) delete process.env.KEEP_BASELINE_REF; else process.env.KEEP_BASELINE_REF = prev; }
+    assert.match(ro.stderr, /town lock held -\d+ ms/, `the old instrument goes negative under a stepped clock:\n${holdLines(ro.stderr)}`);
+  }
+});
+
+test("POS-1166 · a hold that cannot be measured prints ? (never 0, never a negative) and is not a refusal; a measured one is whole milliseconds", { skip }, () => {
+  const text = readFileSync(join(OFFICE, "deploy", "office-keep.sh"), "utf8");
+  const body = (name) => new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$`, "m").exec(text)?.[0];
+  assert.ok(body("keep_now_ms") && body("keep_held"), "the two helpers are in the script");
+  const drive = (uptimeFile) => {
+    const script = `${body("keep_now_ms").replaceAll("/proc/uptime", uptimeFile)}\n${body("keep_held")}\na="$(keep_now_ms)"\nkeep_held probe "$a"\nkeep_held direct x\necho "now=$(keep_now_ms)"\n`;
+    return spawnSync(SH, ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH } });
+  };
+  const gone = drive("/nonexistent/uptime");
+  assert.equal(gone.status, 0, "an unreadable clock is not a failure of the tick");
+  assert.match(gone.stderr, /town lock held \? ms \(probe\)/, `an unreadable clock is named unmeasured:\n${gone.stderr}`);
+  assert.match(gone.stderr, /town lock held \? ms \(direct\)/);
+  assert.match(gone.stdout, /now=x/);
+  assert.doesNotMatch(gone.stderr, /held (0|-\d+) ms/, "unknown is never zero and never negative");
+  const real = drive("/proc/uptime");
+  assert.equal(real.status, 0);
+  assert.match(real.stderr, /town lock held (\d+) ms \(probe\)/, `a readable clock measures:\n${real.stderr}`);
+  assert.match(real.stderr, /town lock held \? ms \(direct\)/, "an unread START is unmeasured too");
+});
+
+test("POS-1166 · the hold-line evidence helper keeps raw lines, and says so when none was captured", () => {
+  assert.equal(holdLines("x\n[office-keep] town lock held -5000 ms (arrival)\ny\n[office-keep] town lock held ? ms (landing)\n"),
+    "[office-keep] town lock held -5000 ms (arrival)\n[office-keep] town lock held ? ms (landing)", "a negative figure and a ? are both visible in a failure message");
+  assert.equal(holdLines("no holds here"), "(no hold line was captured)");
 });
 
 test("POS-1166 · another writer lands during the plan: commit refused moved, its commit kept, nothing restored over it, and the next tick mints each payment once", { skip: flockSkip }, async () => {
@@ -1133,8 +1208,8 @@ test("POS-1166 FIX · three staked events and a free one due: all complete in ON
   assert.equal(calls(fx).filter((c) => c === "sparks").length, 3, "the landing's pass and one per round");
   const order = calls(fx).filter((c) => ["sparks", "hearth_joins"].includes(c));
   assert.deepEqual(order, ["sparks", "sparks", "sparks", "hearth_joins"], "the Hearth joins once, in the last hold, after every completion");
-  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 1\)/);
-  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 2\)/);
+  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 1\)/, `round 1's hold:\n${holdLines(r.stderr)}`);
+  assert.match(r.stderr, /town lock held \d+ ms \(sparks round 2\)/, `round 2's hold:\n${holdLines(r.stderr)}`);
   assert.doesNotMatch(r.stderr, /sparks round 3/);
   assert.equal(status(fx), "");
   // THE PEAK (FIX-c205): one scratch checkout at a time. Each verify runs with only its own checkout in SNAP (the plan's is let

@@ -198,7 +198,23 @@ KEEP_WORK="$SNAP/work"
 # once its candidate and plan files are written, each sparks round's once its verdict is saved. So SNAP holds ONE checkout at a
 # time (the plan's, then each round's, then the panes'), never one per round. Only paths under SNAP, as keep_finish's own.
 keep_release() { case "$1" in "$SNAP"/?*) rm -rf -- "$1" ;; esac; }
-keep_now_ms() { date +%s%3N 2>/dev/null || echo x; }
+# The instrument for HOLD DURATIONS is the kernel's monotonic uptime (/proc/uptime, read by the shell itself: no fork, no PATH, in
+# hundredths of a second), never the calendar. A wall-clock step (NTP, a manual set) between a lock's grant and its release made
+# `date` run backwards and the line print a negative figure (POS-1166). Calendar time stays on the receipts and the run stamps above.
+# A read that fails prints x, and keep_held then says the hold was NOT MEASURED: unknown is never zero and never clamped.
+keep_now_ms() {
+  if read -r kn_up _ </proc/uptime 2>/dev/null; then
+    case "$kn_up" in
+      *[!0-9.]*|.*|*.|*.*.*) ;;
+      [0-9]*.[0-9][0-9]*)
+        kn_int="${kn_up%%.*}"; kn_frac="${kn_up#*.}"
+        kn_frac="${kn_frac%"${kn_frac#??}"}"   # the first two decimals: hundredths
+        kn_frac="${kn_frac#0}"; kn_frac="${kn_frac:-0}"   # no leading zero: dash reads 08 as a bad octal
+        echo "$(( (kn_int * 100 + kn_frac) * 10 ))"; return 0 ;;
+    esac
+  fi
+  echo x
+}
 # One journal line per hold, measured the same way each time: from the lock's grant to its release.
 keep_held() {
   kh_now="$(keep_now_ms)"

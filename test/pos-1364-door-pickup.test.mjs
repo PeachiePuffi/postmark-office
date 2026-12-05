@@ -104,7 +104,8 @@ const heldBy = async (id) => (await (await import("../src/world.mjs")).worldMark
 const refusedAsDoor = (id) => (e) => {
   assert.equal(e.code, 409, `${e.defect} — ${e.hint}`);
   assert.equal(e.defect, `${id} is a door, not a thing`);
-  assert.match(e.hint, /^a door is part of what its maker built, so it stays where it stands: it is not picked up or carried\. Nothing was recorded\.$/);
+  // the pointer a visitor refused at a holding door still needs (the portable:false refusal's own, kept: POS-1364 L1), naming THIS door; no act written
+  assert.equal(e.hint, `a door is part of what its maker built, so it stays where it stands: it is not picked up or carried; if it holds things, take from it instead: world { do: "take", args: { from: "${id}" } }. Nothing was recorded.`);
   return true;
 };
 

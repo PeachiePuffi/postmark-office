@@ -1721,7 +1721,7 @@ async function holdAct(name, args = {}, key = null, verb = null) {
       // is by the declared class's lineage, before the `portable` read, so no record can say otherwise; it takes no holder's contents (that is the
       // `from:` route, untouched) and a classless or classed non-door mark is as it was.
       if (m && markClassOf(m) != null && lineageOf(markClassOf(m), classExtendsOf()).includes("door"))
-        throw bounce(409, `${args.thing} is a door, not a thing`, "a door is part of what its maker built, so it stays where it stands: it is not picked up or carried. Nothing was recorded.");
+        throw bounce(409, `${args.thing} is a door, not a thing`, "a door is part of what its maker built, so it stays where it stands: it is not picked up or carried; if it holds things, take from it instead: world { do: \"take\", args: { from: \"" + args.thing + "\" } }. Nothing was recorded.");
       // FROM THE thing/portable PROPERTY (sovereign, default true), for any thing (LOGOS v2, O2; review-610 B2)
       if (m && !(await import("./kind-holding.mjs")).portableMark(m, classProperty))
         throw bounce(409, `${args.thing} is fixed where it stands`, "its maker made it portable: false, so it is not carried; if it holds things, take from it instead: world { do: \"take\", args: { from: \"" + args.thing + "\" } }. Nothing was recorded.");

@@ -96,7 +96,7 @@ export function mayHold(className, view) {
  * capacity (24, constitution), no `open` (a give to a resident follows the
  * general consent law). A mark: its class's `holder`, `capacity` and `open`,
  * the mark's own sovereign fields counting (holding-law § holdingOf). A mark
- * that names no thing class holds nothing.
+ * whose class is neither a thing nor a door (`mayHold`) holds nothing.
  */
 export function holderLawOf({ holder, mark = null, view }) {
   if (!String(holder).includes("/")) {

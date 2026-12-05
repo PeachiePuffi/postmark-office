@@ -35,10 +35,10 @@ const LAW = [
   prop("thing", "holder", false, "sovereign"), prop("thing", "capacity", 30, "sovereign", "holder"),
   prop("thing", "min", 1, "constitution", "capacity"), prop("thing", "max", 120, "constitution", "capacity"),
   prop("thing", "open", true, "sovereign", "holder"), prop("thing", "portable", true, "sovereign"),
-  // the door's declared holding (the-town/door-holder, door-open): sovereign, capacity within 1..120, open by default; a door is not portable
+  // the door's declared holding (the-town/door-holder, door-open): sovereign, capacity within 1..120, open by default
   prop("door", "holder", false, "sovereign"), prop("door", "capacity", 30, "sovereign", "holder"),
   prop("door", "min", 1, "constitution", "capacity"), prop("door", "max", 120, "constitution", "capacity"),
-  prop("door", "open", true, "sovereign", "holder"), prop("door", "portable", false, "sovereign"),
+  prop("door", "open", true, "sovereign", "holder"),   // and NO `portable` on door: S211 declares none, so the default (true) is what a door reads
 ];
 const VIEW = classViewOf(lawSnapshotFromRows(LAW));
 
@@ -108,6 +108,8 @@ test("2 · a visitor in reach is OFFERED a crumb from the bag, and a give of wha
   assert.ok(giving.some((p) => p.verb === "give" && p.object === BAG), "give Exhibit 8 into the bag");
 });
 
+// S211 declares no `portable` on door, so a door reads the default (true): it is the `isThing` guard in usablePairs, not a
+// property, that withholds the whole-door take. Removing the guard fails this test, 2c and 3 (checked).
 test("2b · a door that holds is offered its CONTENTS, never itself: whole-door non-pickup", () => {
   assert.deepEqual(canVerbs(pairs({ marks: [BAG] })), [], "an empty bag door on the ground: nothing to take, and the door is not a thing to pick up");
   assert.ok(!pairs({ marks: [BAG, CRUMB], attachments: [row(BAG, CRUMB)] }).some((p) => p.verb === "drop"), "never dropped");

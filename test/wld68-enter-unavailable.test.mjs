@@ -11,10 +11,12 @@
 // portal; still a 422 with the clone's defect; nothing recorded, nobody moved;
 // and every other enter answer as before. All names are synthetic.
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { enterViaOffice } from "../src/world-crossings.mjs";
@@ -147,4 +149,31 @@ test("the special refusals keep their status, hint and fields", { skip: SKIP }, 
   assert.equal(c.hint, "name one of the portal's ways with into: <id>. Nothing was recorded");
   assert.deepEqual(c.choose.map((w) => w.id), ["quill/gallery", "quill/lane"]);
   nothingHappened(atDoor, "choose");
+});
+
+// ── TEMPORARY PROVENANCE PROBE (POS-1364, one CI run; DIAGNOSTIC ONLY, MUST NOT SHIP) ────────────────────────────────────────────────────────
+// What the failing enterViaOffice path actually imported (src/world-branches.mjs § importEngineAt records it as it imports), which file under the
+// materialised engine carries the door lint's sentence, and the clone's own newest settlement tags. Metadata only.
+after(() => {
+  try {
+    const probe = globalThis.__POS1364_ENGINE_PROBE ?? [];
+    const out = { probe_entries: probe.length, imports: probe.slice(0, 12), dirs: [] };
+    const git = (...a) => { try { return execFileSync("git", ["-C", CLONE, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch (e) { return `(git: ${String(e.message).slice(0, 60)})`; } };
+    out.clone = { root: CLONE, head: git("rev-parse", "HEAD"), settlement_tags_newest3: git("tag", "--list", "settlement/*", "--sort=-version:refname").split("\n").slice(0, 3),
+      settlement_tag_count: git("tag", "--list", "settlement/*").split("\n").length, tree_has_lint: false };
+    try { out.clone.tree_has_lint = readFileSync(join(CLONE, "tools", "mark-lint.mjs"), "utf8").includes("door's alone"); } catch { out.clone.tree_has_lint = null; }
+    for (const dir of [...new Set(probe.map((p) => p.dir))].slice(0, 3)) {
+      const rows = [];
+      let n = 0;
+      for (const name of readdirSync(join(dir, "tools"))) {
+        if (!name.endsWith(".mjs") || n++ > 400) continue;
+        const text = readFileSync(join(dir, "tools", name), "utf8");
+        if (text.includes("door's alone")) rows.push({ file: name, sha256: createHash("sha256").update(text).digest("hex").slice(0, 16), bytes: text.length, mtime: statSync(join(dir, "tools", name)).mtime.toISOString() });
+      }
+      let siblings = [];
+      try { siblings = readdirSync(dirname(dir)).filter((x) => x.endsWith("--tools")).length; } catch { siblings = null; }
+      out.dirs.push({ dir, files_with_the_door_lint_sentence: rows, engine_dirs_in_cache_root: siblings });
+    }
+    console.error("POS1364-ENGINE-PROBE " + JSON.stringify(out));
+  } catch (e) { console.error("POS1364-ENGINE-PROBE failed: " + String(e?.message ?? e).slice(0, 200)); }
 });

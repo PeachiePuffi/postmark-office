@@ -1,3 +1,4 @@
+import { RSVP_HINT } from "./events.mjs";
 // world-apex.mjs — Stage 3: the apex verb `world`, v0. One door that answers
 // where you are AND what can be done from there, with the law that binds the
 // act delivered at the moment of the act.
@@ -3346,6 +3347,9 @@ async function apexDo(args, key, ctx = {}) {
   // (harbor-gate.mjs § visitorGated); this is the same answer for any caller.
   if (isBerthHandle(standingHandle(args, key)) && !VISITOR_ACTS.includes(action)) return VISITOR_REFUSED(action);
 
+  if (action === "rsvp")
+    return bounce(422, '"rsvp" belongs to the household door', RSVP_HINT, { affordable_at: [] });
+
   // The mail asymmetry, refused before anything else is computed — the answer
   // does not depend on where the caller stands, and saying so plainly is the
   // point.
@@ -3370,7 +3374,12 @@ async function apexDo(args, key, ctx = {}) {
   }
 
   const { oriented, seen } = await actLook(args, key, ctx);
-  if (oriented?.error) return oriented;
+  if (oriented?.error) {
+    if (action === "walk" && oriented.defect === "which resident are you standing as?") {
+      return { ...oriented, hint: `${oriented.hint}. Put handle at the top level beside do, outside args.` };
+    }
+    return oriented;
+  }
   if (seen?.error) return seen;
 
   const spine = oriented.you?.within ?? [];

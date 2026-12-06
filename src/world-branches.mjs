@@ -610,25 +610,7 @@ export function engineDirAt(repo) {
 }
 
 /** Import one engine module from the newest blessing (engineDirAt). */
-// ── TEMPORARY PROVENANCE PROBE (POS-1364, one CI run; DIAGNOSTIC ONLY, MUST NOT SHIP) ──────────────────────────────────────────────────────────
-// Records, for each import this function actually makes, the clone root, the blessed ref and sha the SAME resolution chose, the keyed cache
-// directory it materialised to, that directory's materialization stamp, and the URL actually imported. Provenance metadata only: no environment,
-// no credentials, no record bodies. Read by test/wld68-enter-unavailable.test.mjs (also temporary).
-export const importEngineAt = (repo, file) => {
-  const dir = engineDirAt(repo);
-  const url = pathToFileURL(join(dir, "tools", file)).href;
-  try {
-    const probe = (globalThis.__POS1364_ENGINE_PROBE ||= []);
-    if (probe.length < 60) {
-      const b = blessed(repo);
-      let stamp = null;
-      try { stamp = readFileSync(join(dir, ".materialized"), "utf8").slice(0, 200); } catch { stamp = null; }
-      probe.push({ file, repo: String(repo), dir, url, cache_root: tmpdir(), dir_is_repo_tree: dir === String(repo),
-        blessed: { ref: b.ref, sha: b.sha, n: b.n, tag: b.tag, source: b.source, main_ref: b.main_ref, main_sha: b.main_sha }, stamp });
-    }
-  } catch { /* a probe never changes the import */ }
-  return import(url);
-};
+export const importEngineAt = (repo, file) => import(pathToFileURL(join(engineDirAt(repo), "tools", file)).href);
 
 // IS THIS PATH IN THE TREE AT THIS REF? `true` / `false`, or `null` when the
 // ref itself cannot be resolved: a question this clone could not ask is not a

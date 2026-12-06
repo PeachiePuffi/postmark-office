@@ -827,7 +827,7 @@ let walkHandlerForTest = null;
 export const __setWalkHandlerForTest = (fn) => { walkHandlerForTest = typeof fn === "function" ? fn : null; };
 const DISPATCH = {
   say: { tool: "world_say", run: (args, key) => worldSay(args, key) },
-  walk: { tool: "world_walk", run: (args, key) => (walkHandlerForTest ?? ((a, k) => walkViaOffice(WORLD_CLONE, a, k)))(args, key) },
+  walk: { tool: "world_walk", run: (args, key) => walkHandlerForTest ? walkHandlerForTest(args, key) : walkViaOffice(WORLD_CLONE, args, key) },
   "leave-mark": { tool: "world_leave_mark", run: (args, key) => leaveMarkViaOffice(WORLD_CLONE, args, key) },
   // The revision family's second verb (founder-ruled 2026-08-19). Amend needs
   // no row of its own: it IS leave-mark with amend: true — a newer declaration
